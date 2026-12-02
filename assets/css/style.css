@@ -235,6 +235,23 @@ textarea.input { min-height: 72px; resize: vertical; }
 .cost-row .x { border: 0; background: none; color: var(--muted); font-size: 22px; }
 .cost-history { margin-top: 6px; }
 .cost-history .chip { max-width: 100%; text-align: left; overflow-wrap: anywhere; white-space: pre-wrap; }
+.lead-line {
+  display: flex; width: 100%; align-items: center; gap: 8px; padding: 10px 12px; margin-bottom: 12px;
+  border: 1px solid var(--line); border-radius: 10px; background: var(--card); text-align: left; font-size: 14px;
+}
+.lead-line b { flex: 1; text-align: right; overflow-wrap: anywhere; }
+.lead-line span { color: var(--muted); }
+.lead-terms { border: 0; margin: 8px 0 0; padding: 0; min-width: 0; }
+.lead-choices { max-height: 28vh; overflow-y: auto; }
+.lead-choices .chip { max-width: 100%; overflow-wrap: anywhere; }
+.lead-charge { margin: 10px 0 0; }
+
+.source-period { margin: 0 0 8px; text-transform: capitalize; }
+.source-result { border-top: 1px solid var(--line); padding: 8px 0; }
+.source-result > div + div { margin-top: 2px; }
+.source-result-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.source-result-head > b { min-width: 0; overflow-wrap: anywhere; }
+.source-result-net { white-space: nowrap; }
 
 .btn {
   display: block; width: 100%; padding: 14px; border-radius: 12px; border: 0;

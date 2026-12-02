@@ -51,13 +51,15 @@ async function copyText(t) {
 }
 
 const DEVICES = ['Холодильник', 'Стиральная машина', 'Телевизор', 'Другое'];
-const EXP_CATS = ['Реклама', 'Колибри', 'Прочее'];
-const EXP_MONTHLY = ['Реклама', 'Колибри']; // платятся раз в месяц — выбирается месяц, а не дата
+const DIRECT_EXPENSE = 'Яндекс Директ';
+const OWN_LEAD = 'Своя · Яндекс Директ';
+const EXP_MONTHLY = ['Реклама', DIRECT_EXPENSE, 'Колибри']; // выбирается месяц, а не дата
+const EXP_CATS = [...EXP_MONTHLY, 'Прочее'];
 const STATUS = { open: 'В работе', sd: 'На СД', closed: 'Закрыта', refused: 'Отказ', cancelled: 'Отмена' };
 const SD_WHAT = ['Плата', 'Модуль', 'Блок питания', 'Техника целиком'];
-const APP_VERSION = '1.49'; // вместе с version.json и CACHE в sw.js
+const APP_VERSION = '1.50'; // вместе с version.json и CACHE в sw.js
 
-const state = { filter: 'all', search: '', month: monthKey(Date.now()) };
+const state = { filter: 'all', search: '', month: monthKey(Date.now()), sourceYear: null };
 let photoUrls = [];
 
 // ---------- Даты ----------
@@ -564,6 +566,86 @@ function bindVisitPicker(picker, onTimeChange) {
   return setValue;
 }
 
+const leadNameKey = (name) => name.trim().replace(/\s+/g, ' ').toLowerCase();
+
+function leadWithAmount(source, amount, date = Date.now()) {
+  return { ...source, amount, paidAt: amount ? source.paidAt || date : null };
+}
+
+function leadLabel(source) {
+  if (!source?.name) return OWN_LEAD;
+  const terms = source.mode === 'percent' ? source.rate + '%' : source.amount ? money(source.amount) : '';
+  return [source.name, terms].filter(Boolean).join(' · ');
+}
+
+async function pickLeadSource(current) {
+  const orders = (await dbAll('orders')).sort((a, b) => b.createdAt - a.createdAt);
+  const recent = new Map();
+  for (const { leadSource: source } of orders) {
+    if (!source?.name) continue;
+    const key = leadNameKey(source.name);
+    if (!recent.has(key)) recent.set(key, source);
+  }
+  const partners = [...recent.values()];
+  const res = await formDialog('Источник заявки', `
+    <div class="chips lead-choices">
+      <button type="button" class="chip" id="ownLead">${OWN_LEAD}</button>
+      ${partners.map((p, i) => `<button type="button" class="chip" data-partner="${i}">${esc(p.name)}</button>`).join('')}
+    </div>
+    <button type="button" class="link" id="newPartner">+ Добавить партнёра</button>
+    <fieldset id="leadTerms" class="lead-terms" hidden disabled>
+      <div class="field"><label for="leadName">Название партнёра</label>
+        <input class="input" id="leadName" name="leadName" required pattern=".*\\S.*"></div>
+      <div class="field"><label for="leadMode">Как оплачивается заявка</label>
+        <select class="input" id="leadMode" name="leadMode">
+          <option value="manual">Цена каждой заявки вручную</option>
+          <option value="percent">Процент после вычета запчастей</option>
+        </select></div>
+      <div class="field" id="leadRateField"><label for="leadRate">Комиссия, %</label>
+        <input class="input" id="leadRate" name="leadRate" type="number" inputmode="decimal" min="0" max="100" step="0.01" required></div>
+      <div class="field" id="leadAmountField"><label for="leadAmount">Оплачено за заявку, ₽</label>
+        <input class="input" id="leadAmount" name="leadAmount" type="number" inputmode="decimal" min="0" step="0.01" placeholder="Можно указать позже"></div>
+    </fieldset>`, (dialog) => {
+    const form = $('form', dialog);
+    const editor = $('#leadTerms', dialog);
+    const { leadName, leadMode, leadRate, leadAmount } = form.elements;
+    const submit = $('button[type=submit]', form);
+    const setMode = () => {
+      const percent = leadMode.value === 'percent';
+      $('#leadRateField', dialog).hidden = leadRate.disabled = !percent;
+      $('#leadAmountField', dialog).hidden = leadAmount.disabled = percent;
+    };
+    const show = (entry) => {
+      editor.hidden = editor.disabled = submit.disabled = false;
+      leadName.value = entry?.name || '';
+      leadMode.value = entry?.mode === 'percent' ? 'percent' : 'manual';
+      leadRate.value = entry?.rate ?? '';
+      const same = entry && current?.name && leadNameKey(entry.name) === leadNameKey(current.name);
+      leadAmount.value = same && current.mode === 'manual' ? current.amount || '' : '';
+      setMode();
+    };
+    submit.disabled = true;
+    if (current?.name) show(current);
+    leadMode.onchange = setMode;
+    $('#ownLead', dialog).onclick = () => { editor.hidden = editor.disabled = true; form.requestSubmit(); };
+    $('#newPartner', dialog).onclick = () => { show(null); leadName.focus(); };
+    $$('[data-partner]', dialog).forEach((button) => button.onclick = () => {
+      const entry = partners[Number(button.dataset.partner)];
+      const same = current?.name && leadNameKey(entry.name) === leadNameKey(current.name);
+      if (same) { show(current); form.requestSubmit(); return; }
+      show(entry);
+      if (entry.mode === 'percent') form.requestSubmit();
+      else leadAmount.focus();
+    });
+  });
+  if (!res) return undefined;
+  if (!res.leadName) return null;
+  const name = res.leadName.replace(/\s+/g, ' ');
+  if (res.leadMode === 'percent') return { name, mode: 'percent', rate: Number(res.leadRate) };
+  const same = current?.mode === 'manual' && leadNameKey(current.name) === leadNameKey(name);
+  return leadWithAmount({ name, mode: 'manual', paidAt: same ? current.paidAt : null }, Number(res.leadAmount) || 0);
+}
+
 async function renderOrderForm(id, warrantyFromId) {
   const o = id ? await dbGet('orders', id) : null;
   if (id && !o) return go('#/orders', true);
@@ -572,6 +654,8 @@ async function renderOrderForm(id, warrantyFromId) {
   const keepsDraft = !o && !warrantyFromId;
   const v = o || (src ? { phone: src.phone, name: src.name, address: src.address, apt: src.apt, entrance: src.entrance, floor: src.floor,
     device: src.device, model: src.model, isWarranty: true, warrantyOf: src.id } : keepsDraft ? readOrderDraft() : {});
+  let leadSource = v.leadSource || null;
+  let leadChanged = false;
   let warrantyOf = v.warrantyOf || null;
   const addressFields = `
       <div class="addr-row">
@@ -610,11 +694,26 @@ async function renderOrderForm(id, warrantyFromId) {
       <div class="field"><label>Заметки</label><textarea class="input" name="notes">${esc(v.notes)}</textarea></div>
       <div class="field"><label>Тип заявки <span class="muted" id="kindNote"></span></label>
         <div class="chips" id="kind">${KINDS.map(([k, t]) => `<button type="button" class="chip ${kindOf(v) === k ? 'on' : ''}" data-v="${k}">${t}</button>`).join('')}</div></div>
+      <button type="button" class="lead-line" id="orderLead" aria-haspopup="dialog">
+        <span>Источник заявки</span><b>${esc(leadLabel(leadSource))}</b><span aria-hidden="true">›</span>
+      </button>
       <button class="btn" type="submit">${o ? 'Сохранить' : 'Создать заявку'}</button>
       ${keepsDraft ? '<button type="button" class="link small" id="discardDraft" hidden>Очистить черновик</button>' : ''}
     </form>`;
   const form = $('#f');
   let saving = false;
+  const leadButton = $('#orderLead', form);
+  leadButton.onclick = async () => {
+    leadButton.disabled = true;
+    try {
+      const selected = await pickLeadSource(leadSource);
+      if (!form.isConnected || saving || selected === undefined) return;
+      leadSource = selected;
+      leadChanged = true;
+      $('b', leadButton).textContent = leadLabel(leadSource);
+      saveDraft();
+    } finally { leadButton.disabled = false; }
+  };
   // «Создать» / «Сохранить» — ещё и в шапке: она всегда видна, листать вниз во время разговора не нужно
   const ts = $('#topSave');
   // дата и время остаются; на время формы прячем значок Диска — иначе кнопка не помещается
@@ -740,10 +839,10 @@ async function renderOrderForm(id, warrantyFromId) {
   function saveDraft() {
     if (!keepsDraft || !form.isConnected) return;
     const data = formValues();
-    const hasDraft = Object.values(data).some(Boolean) || !!device || kind !== 'new';
+    const hasDraft = Object.values(data).some(Boolean) || !!device || kind !== 'new' || !!leadSource;
     discard.hidden = !hasDraft;
     writeDraft(hasDraft ? { ...data, ...visitFields(data.visitAt),
-      device, kindAuto, kindTouched, isRepeat: kind === 'repeat', isWarranty: kind === 'warranty', warrantyOf, hintedFor } : null);
+      device, kindAuto, kindTouched, isRepeat: kind === 'repeat', isWarranty: kind === 'warranty', warrantyOf, hintedFor, leadSource } : null);
   }
   if (discard) {
     discard.onclick = () => {
@@ -978,6 +1077,7 @@ async function renderOrderForm(id, warrantyFromId) {
       if ('model' in fields && rec.model !== fields.model) delete rec.modelAuto;
       if ('device' in fields && rec.device !== fields.device) delete rec.deviceAuto;
       Object.assign(rec, fields, { updatedAt: now, kindSet: true });
+      if (!o || leadChanged) rec.leadSource = leadSource;
       if (!o || kind !== initialKind || warrantyOf !== initialWarrantyOf) {
         if (kind === 'warranty') rec.isWarranty = true; else delete rec.isWarranty;
         if (kind === 'warranty' && warrantyOf) rec.warrantyOf = warrantyOf; else delete rec.warrantyOf;
@@ -1030,6 +1130,7 @@ async function renderOrder(id) {
   setTitle('Заявка №' + o.num, true);
   const tel = digits(o.phone);
   const net = orderNet(o);
+  const fee = leadCost(o);
   const parent = o.warrantyOf ? await dbGet('orders', o.warrantyOf) : null;
   let report = '';
   const sdLineHtml = o.sd ? `<p class="small muted" style="margin:8px 0 0">🔧 был на СД с ${esc(dayShort(o.sd.at))}${o.sd.what ? ' · ' + esc(o.sd.what) : ''}${o.sd.advance ? ' · аванс ' + money(o.sd.advance) : ''}</p>` : '';
@@ -1040,8 +1141,9 @@ async function renderOrder(id) {
       <div class="row card-head"><h2 class="grow">Отчёт · ${esc(fmtDate(o.closedAt, false))}</h2><a class="link small" href="#/close/${o.id}">Изменить</a></div>
       <div class="stat">
         <span>Оплата клиента</span><b>${money(o.income)}</b>
-        ${(o.costs || []).length ? `<span>Расходы</span><span>− ${money(orderCosts(o))}</span>
+        ${(o.costs || []).length ? `<span>Расходы на ремонт</span><span>− ${money(orderCosts(o))}</span>
         <div class="stat-note">${(o.costs || []).map((c) => esc(c.name || 'расход') + ((o.costs || []).length > 1 ? ' — ' + money(c.amount) : '')).join('<br>')}</div>` : ''}
+        ${fee ? `<span>Партнёру · ${esc(o.leadSource.name)}</span><span>− ${money(fee)}</span>` : ''}
         <div class="sep"></div>
         <span class="em">Чистыми</span><span class="em ${net >= 0 ? 'pos' : 'neg'}">${money(net)}</span>
       </div>
@@ -1095,6 +1197,7 @@ async function renderOrder(id) {
         ${o.phone ? `<dt>Телефон</dt><dd>${esc(o.phone)}${!o.address ? copyBtn : ''}</dd>` : ''}
         ${o.address ? `<dt>Адрес</dt><dd><span class="copy-tap" data-a="copyc">${esc(fullAddress(o))}</span>${copyBtn}</dd>` : ''}
         ${o.problem ? `<dt>Проблема</dt><dd>${esc(o.problem)}</dd>` : ''}
+        ${o.leadSource?.name ? `<dt>Источник</dt><dd>${esc(leadLabel(o.leadSource))}</dd>` : ''}
         ${visitDate(o) && isActive(o.status) ? `<dt>Дата выезда</dt><dd>${esc(visitLabel(o))}</dd>` : ''}
         ${parent ? `<dt>Гарантия к</dt><dd><a href="#/order/${parent.id}">№${parent.num}</a> от ${esc(fmtDate(parent.closedAt || parent.createdAt, false))}</dd>` : ''}
         ${o.notes ? `<dt>Заметки</dt><dd>${esc(o.notes)}</dd>` : ''}
@@ -1511,6 +1614,7 @@ async function renderClose(id) {
   setTitle('Отчёт · №' + o.num, true);
   const costs = (o.costs && o.costs.length) ? o.costs : [{ name: '', amount: '' }];
   const history = pastCostNames(orders, id);
+  const source = o.leadSource;
   // Гарантия: число + дней/месяцев; по умолчанию 12 дней, у уже закрытой — как было
   let warN = o.warrantyMonths || o.warrantyDays || (wasClosed ? '' : 12);
   let warU = o.warrantyMonths ? 'm' : 'd';
@@ -1526,6 +1630,11 @@ async function renderClose(id) {
         <button type="button" class="link" id="addCost">+ Добавить расход</button>
         <div class="chips cost-history" id="costHistory" role="group" aria-label="Прошлые расходы" ${history.length ? '' : 'hidden'}></div>
         <button type="button" class="link small" id="moreCostHistory" hidden>Ещё расходы</button>
+        ${source?.mode === 'manual' ? `<div class="field lead-charge">
+          <label for="partnerPayment">Заявка от ${esc(source.name)} · оплачено, ₽</label>
+          <input class="input" type="number" id="partnerPayment" inputmode="decimal" min="0" step="0.01"
+            placeholder="0" value="${esc(source.amount || '')}">
+        </div>` : ''}
         <div class="total" id="total"></div>
       </div>
       <div class="card">
@@ -1556,16 +1665,21 @@ async function renderClose(id) {
     const [n, a] = $$('input', r);
     return { name: n.value.trim(), amount: parseMoney(a.value) };
   }).filter((c) => c.name || c.amount);
+  const partnerPayment = $('#partnerPayment');
   const recalc = () => {
     const inc = parseMoney($('[name=income]').value);
-    const cs = readCosts().reduce((s, c) => s + c.amount, 0);
-    const net = inc - cs;
+    const preview = { status: 'closed', income: inc, costs: readCosts(),
+      leadSource: partnerPayment ? leadWithAmount(source, Number(partnerPayment.value) || 0) : source };
+    const cs = orderCosts(preview);
+    const fee = leadCost(preview);
+    const net = orderNet(preview);
     $('#total').innerHTML = `<span>Оплата клиента</span><span>${money(inc)}</span>
-      <span>Расходы</span><span>− ${money(cs)}</span>
+      <span>Расходы на ремонт</span><span>− ${money(cs)}</span>
+      ${source?.name ? `<span>Партнёру · ${esc(source.name)}${source.mode === 'percent' ? ` (${esc(source.rate)}%)` : ''}</span><span>− ${money(fee)}</span>` : ''}
       <span class="sum">Чистыми</span><span class="sum ${net >= 0 ? 'pos' : 'neg'}">${money(net)}</span>`;
     // итог рядом с кнопкой — сумма и действие видны вместе
     $('#netBar').innerHTML = `<span class="muted small">Чистыми</span><b class="${net >= 0 ? 'pos' : 'neg'}">${money(net)}</b>
-      <span class="muted small">${money(inc)}${cs ? ' − ' + money(cs) : ''}</span>`;
+      <span class="muted small">${money(inc)}${cs + fee ? ' − ' + money(cs + fee) : ''}</span>`;
   };
   costs.forEach((c) => addRow(c));
   $('#addCost').onclick = () => addRow({ name: '', amount: '' }, true);
@@ -1606,6 +1720,13 @@ async function renderClose(id) {
   $('#f').onsubmit = async (e) => {
     e.preventDefault();
     const fresh = await dbGet('orders', id);
+    if (!fresh) { toast('Заявка больше не существует'); return; }
+    if (partnerPayment && Number(partnerPayment.value) !== (Number(source.amount) || 0)) {
+      if (fresh.leadSource?.mode !== 'manual' || leadNameKey(fresh.leadSource.name) !== leadNameKey(source.name)) {
+        toast('Источник заявки изменился. Откройте отчёт о закрытии заново.'); return;
+      }
+      fresh.leadSource = leadWithAmount(fresh.leadSource, Number(partnerPayment.value));
+    }
     const date = $('[name=date]').value;
     const cs = readCosts();
     const diag = $('#diag').checked;
@@ -1663,7 +1784,8 @@ async function renderExpenseForm(id) {
     $('#monthF').hidden = !monthly; $('#dateF').hidden = monthly;
     $('#mName').textContent = monthName(month);
     $('#cLabel').innerHTML = monthly ? 'Комментарий <span class="muted">— можно не писать</span>' : 'За что заплачено';
-    $('[name=comment]').placeholder = cat === 'Реклама' ? 'Например: Авито, Яндекс' : cat === 'Колибри' ? 'колл-трекинг' : 'Например: бензин, инструмент, связь';
+    $('[name=comment]').placeholder = cat === 'Реклама' ? 'Например: Авито' : cat === 'Колибри' ? 'колл-трекинг'
+      : cat === DIRECT_EXPENSE ? '' : 'Например: бензин, инструмент, связь';
   };
   $$('#cats .chip').forEach((c) => c.onclick = () => { cat = c.dataset.v; $$('#cats .chip').forEach((x) => x.classList.toggle('on', x === c)); sync(); });
   $('#mPrev').onclick = () => { month = shiftMonth(month, -1); sync(); };
@@ -1709,12 +1831,80 @@ function monthStats(orders, expenses, key) {
   const closed = done.filter((o) => o.status === 'closed');
   const income = closed.reduce((s, o) => s + (Number(o.income) || 0), 0);
   const parts = closed.reduce((s, o) => s + orderCosts(o), 0);
+  const fees = orders.flatMap((o) => {
+    const date = leadCostDate(o);
+    const amount = date && monthKey(date) === key ? leadCost(o) : 0;
+    return amount ? [{ date, amount }] : [];
+  });
+  const partner = fees.reduce((s, f) => s + f.amount, 0);
   const exps = expenses.filter((e) => monthKey(e.date) === key);
   const byCat = {};
   exps.forEach((e) => { byCat[e.category] = (byCat[e.category] || 0) + e.amount; });
   const other = exps.reduce((s, e) => s + e.amount, 0);
+  const net = income - parts - partner;
   return { done, closed, refused: done.filter((o) => o.status === 'refused').length, cancelled: done.filter((o) => o.status === 'cancelled').length,
-    income, parts, net: income - parts, byCat, other, profit: income - parts - other };
+    income, parts, fees, partner, net, byCat, other, profit: net - other };
+}
+
+function sourceStats(orders, expenses, period) {
+  const inPeriod = (date) => date && monthKey(date).startsWith(period);
+  const bySource = new Map();
+  const group = (name = '') => {
+    const key = leadNameKey(name);
+    if (!bySource.has(key)) {
+      bySource.set(key, { name: name || OWN_LEAD, own: !name, received: 0, closed: 0, income: 0, parts: 0, fees: 0 });
+    }
+    return bySource.get(key);
+  };
+  for (const o of orders) {
+    const received = inPeriod(o.createdAt);
+    const closed = o.status === 'closed' && inPeriod(o.closedAt);
+    const fee = inPeriod(leadCostDate(o)) ? leadCost(o) : 0;
+    if (!received && !closed && !fee) continue;
+    const row = group(o.leadSource?.name);
+    if (received) row.received++;
+    if (closed) {
+      row.closed++;
+      row.income += Number(o.income) || 0;
+      row.parts += orderCosts(o);
+    }
+    row.fees += fee;
+  }
+  for (const e of expenses) {
+    if (e.category === DIRECT_EXPENSE && inPeriod(e.date)) group().fees += Number(e.amount) || 0;
+  }
+  return [...bySource.values()].sort((a, b) => Number(a.own) - Number(b.own) || a.name.localeCompare(b.name, 'ru'));
+}
+
+function renderSourceReport(orders, expenses, month) {
+  const card = $('#sourceReport');
+  const year = state.sourceYear;
+  const rows = sourceStats(orders, expenses, year ? String(year) : month);
+  card.innerHTML = `<h2>Источники заявок</h2>
+    <div class="seg" role="group" aria-label="Период отчёта по источникам">
+      <button type="button" id="sourceMonth" aria-pressed="${!year}" class="${year ? '' : 'on'}">Месяц</button>
+      <button type="button" id="sourceYear" aria-pressed="${!!year}" class="${year ? 'on' : ''}">Год</button>
+    </div>
+    ${year ? `<div class="month-nav"><button type="button" id="sourcePrev" aria-label="Предыдущий год">‹</button>
+      <b>${year}</b><button type="button" id="sourceNext" aria-label="Следующий год">›</button></div>`
+      : `<p class="source-period muted small">${monthName(month)}</p>`}
+    ${rows.length ? rows.map((r) => {
+      const net = r.income - r.parts - r.fees;
+      return `<div class="source-result">
+        <div class="source-result-head"><b>${esc(r.name)}</b>
+          <div class="source-result-net"><span class="muted small">Чистыми</span> <b class="${net < 0 ? 'neg' : 'pos'}">${money(net)}</b></div></div>
+        <div class="muted small">Получено ${r.received} · Закрыто ${r.closed}</div>
+        <div class="muted small">Оплата ${money(r.income)} · Запчасти ${money(r.parts)}</div>
+        <div class="small">${r.own ? 'Расходы на Директ' : 'Партнёру'} ${money(r.fees)}</div>
+      </div>`;
+    }).join('') : '<p class="note">За выбранный период данных пока нет.</p>'}`;
+  const select = (value) => { state.sourceYear = value; renderSourceReport(orders, expenses, month); };
+  $('#sourceMonth', card).onclick = () => select(null);
+  $('#sourceYear', card).onclick = () => select(year || Number(month.slice(0, 4)));
+  if (year) {
+    $('#sourcePrev', card).onclick = () => select(year - 1);
+    $('#sourceNext', card).onclick = () => select(year + 1);
+  }
 }
 
 async function renderReport() {
@@ -1729,7 +1919,7 @@ async function renderReport() {
   s.closed.forEach((o) => { const k = by[kindOf(o)]; const inc = Number(o.income) || 0; k.n++; k.inc += inc; if (inc > 0) k.paid++; });
   const avg = by.new.paid ? by.new.inc / by.new.paid : 0;
   const perClient = by.new.paid ? s.income / by.new.paid : 0;
-  const ads = (s.byCat['Реклама'] || 0) + (s.byCat['Колибри'] || 0);
+  const ads = EXP_MONTHLY.reduce((sum, category) => sum + (s.byCat[category] || 0), 0);
   const orDash = (x) => (x ? money(x) : '—');
   const byDev = {};
   s.closed.forEach((o) => { const d = o.device || 'Не указано'; byDev[d] = byDev[d] || { n: 0, net: 0 }; byDev[d].n++; byDev[d].net += orderNet(o); });
@@ -1743,9 +1933,10 @@ async function renderReport() {
   const [yy, mm] = key.split('-').map(Number);
   const nDays = new Date(yy, mm, 0).getDate();
   const perDay = Array(nDays).fill(0);
-  s.closed.forEach((o) => { perDay[new Date(o.closedAt).getDate() - 1] += orderNet(o); });
+  s.closed.forEach((o) => { perDay[new Date(o.closedAt).getDate() - 1] += (Number(o.income) || 0) - orderCosts(o); });
+  s.fees.forEach(({ date, amount }) => { perDay[new Date(date).getDate() - 1] -= amount; });
   const maxDay = Math.max(1, ...perDay.map(Math.abs));
-  const workDays = perDay.filter((x) => x).length;
+  const workDays = new Set(s.closed.map((o) => new Date(o.closedAt).getDate())).size;
   const today = monthKey(Date.now()) === key ? new Date().getDate() : 0;
   const total = s.closed.length + s.refused + s.cancelled;
   const exps = expenses.filter((e) => monthKey(e.date) === key).sort((a, b) => b.date - a.date);
@@ -1757,13 +1948,15 @@ async function renderReport() {
       <div class="big-num ${s.profit >= 0 ? 'pos' : 'neg'}">${money(s.profit)}</div>
       <div class="stat" style="margin-top:12px">
         <span>Оплата клиентов</span><b>${money(s.income)}</b>
-        <span>Расходы</span><span>− ${money(s.parts)}</span>
+        <span>Расходы на ремонт</span><span>− ${money(s.parts)}</span>
+        ${s.partner ? `<span>Оплата партнёрам</span><span>− ${money(s.partner)}</span>` : ''}
         <span>Чистыми с заявок</span><b>${money(s.net)}</b>
         ${Object.entries(s.byCat).map(([c, v]) => `<span class="muted">− ${esc(c)}</span><span class="muted">${money(v)}</span>`).join('')}
         <div class="sep"></div>
         <span class="em">Итого прибыль</span><span class="em ${s.profit >= 0 ? 'pos' : 'neg'}">${money(s.profit)}</span>
       </div>
     </div>
+    <section class="card" id="sourceReport"></section>
     <div class="card">
       <div class="row card-head"><h2 class="grow">Реклама и прочее</h2><a class="btn sec mini" href="#/expense/new">+ Добавить</a></div>
       ${exps.length ? `<div class="list">${exps.map((e) => `<a class="item" href="#/expense/${e.id}" style="border:0;padding:6px 0">
@@ -1777,7 +1970,7 @@ async function renderReport() {
         <span class="v">${v && Math.abs(v) / maxDay > 0.45 ? short(v) : ''}</span>
         <i class="${v < 0 ? 'neg' : ''}" style="height:${Math.round(Math.abs(v) / maxDay * 100)}%"></i>
         <span>${(i + 1) % 5 === 0 || i === 0 ? i + 1 : ''}</span></div>`).join('')}</div>
-      <p class="note" style="margin-bottom:0">Рабочих дней с заработком: ${workDays}${workDays ? ', в среднем ' + money(s.net / workDays) + ' в день' : ''}</p>
+      <p class="note" style="margin-bottom:0">Дней с закрытыми заявками: ${workDays}${workDays ? ', в среднем ' + money(s.net / workDays) + ' в день' : ''}</p>
     </div>
     <div class="card">
       <h2>Выезды</h2>
@@ -1813,6 +2006,7 @@ async function renderReport() {
         ${o.status === 'closed' ? `<span class="${orderNet(o) >= 0 ? 'pos' : 'neg'}">${money(orderNet(o))}</span>` : `<span class="badge ${o.status}">${STATUS[o.status]}</span>`}</div></a>`).join('')}</div></div>` : ''}`;
   $('#prev').onclick = () => { state.month = shiftMonth(key, -1); renderReport(); };
   $('#next').onclick = () => { state.month = shiftMonth(key, 1); renderReport(); };
+  renderSourceReport(orders, expenses, key);
 }
 
 // ================= ПАРОЛЬ, ДИСК И КОПИИ =================

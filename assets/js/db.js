@@ -202,6 +202,17 @@ async function dbRemovePhoto(id) {
 function orderCosts(o) {
   return (o.costs || []).reduce((s, c) => s + (Number(c.amount) || 0), 0);
 }
+function leadCost(o) {
+  const source = o.leadSource;
+  if (source?.mode === 'manual') return Math.max(0, Number(source.amount) || 0);
+  if (source?.mode !== 'percent' || o.status !== 'closed') return 0;
+  const base = Math.max(0, (Number(o.income) || 0) - orderCosts(o));
+  const rate = Math.max(0, Math.min(100, Number(source.rate) || 0));
+  return Math.round(base * rate) / 100;
+}
+function leadCostDate(o) {
+  return o.leadSource?.mode === 'manual' ? o.leadSource.paidAt || o.createdAt : o.closedAt;
+}
 function orderNet(o) {
-  return (Number(o.income) || 0) - orderCosts(o);
+  return (Number(o.income) || 0) - orderCosts(o) - leadCost(o);
 }
