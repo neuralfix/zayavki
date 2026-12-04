@@ -57,7 +57,7 @@ const EXP_MONTHLY = ['Реклама', DIRECT_EXPENSE, 'Колибри']; // в�
 const EXP_CATS = [...EXP_MONTHLY, 'Прочее'];
 const STATUS = { open: 'В работе', sd: 'На СД', closed: 'Закрыта', refused: 'Отказ', cancelled: 'Отмена' };
 const SD_WHAT = ['Плата', 'Модуль', 'Блок питания', 'Техника целиком'];
-const APP_VERSION = '1.50'; // вместе с version.json и CACHE в sw.js
+const APP_VERSION = '1.51'; // вместе с version.json и CACHE в sw.js
 
 const state = { filter: 'all', search: '', month: monthKey(Date.now()), sourceYear: null };
 let photoUrls = [];
@@ -174,6 +174,7 @@ async function updateSyncBadge() {
 
 // ---------- Маршруты ----------
 async function route() {
+  stopOrderPaging();
   photoUrls.forEach((u) => URL.revokeObjectURL(u)); photoUrls = [];
   const h = location.hash || '#/today';
   const [, name, id] = h.split('/');
@@ -267,6 +268,14 @@ function matches(o, q, addressQueries, addressTerms) {
   return tries.some((t) => tel.includes(t));
 }
 
+const ORDER_PAGE_SIZE = 50;
+let orderListObserver = null;
+
+function stopOrderPaging() {
+  orderListObserver?.disconnect();
+  orderListObserver = null;
+}
+
 async function renderOrders() {
   const hash = location.hash;
   const all = await dbAll('orders');
@@ -281,7 +290,7 @@ async function renderOrders() {
     </div>
     <input class="search" type="search" placeholder="Поиск: имя, телефон, адрес, №" value="${esc(state.search)}">
     <div class="list" id="list"></div>
-    <div class="fab-space"></div>
+    <div class="fab-space" id="ordersEnd" aria-hidden="true"></div>
     <a class="fab" href="#/new" aria-label="Новая заявка">+</a>`;
   $$('.seg button', view).forEach((b) => b.onclick = () => { state.filter = b.dataset.f; renderOrders(); });
   $('.search', view).oninput = (e) => { state.search = e.target.value; drawList(all); };
@@ -289,11 +298,12 @@ async function renderOrders() {
 }
 
 function drawList(all) {
+  stopOrderPaging();
   const q = state.search.trim().toLowerCase();
   const addressQueries = orderSearchQueries(q);
   const addressTerms = !addressQueries.length && /[а-яёa-z]/i.test(q) ? orderSearchTerms(q) : [];
   const f = state.filter;
-  let list = all.filter((o) => (f === 'all' || (f === 'war' ? inWarrantyTab(o) : f === 'closed' ? !isActive(o.status) : o.status === f)) && matches(o, q, addressQueries, addressTerms));
+  const list = all.filter((o) => (f === 'all' || (f === 'war' ? inWarrantyTab(o) : f === 'closed' ? !isActive(o.status) : o.status === f)) && matches(o, q, addressQueries, addressTerms));
   // В работе: сначала по дате выезда, затем без даты — новые сверху.
   // На СД: давние сверху. Закрытые, отказы, отмены: свежие сверху. «Все» — в таком же порядке группами.
   const rank = (o) => (o.status === 'open' ? 0 : o.status === 'sd' ? 1 : 2);
@@ -311,7 +321,7 @@ function drawList(all) {
     return;
   }
   if (!groupClosed) {
-    el.innerHTML = list.map(orderListItem).join('');
+    renderOrderPages(el, [{ orders: list }]);
     return;
   }
 
@@ -326,25 +336,72 @@ function drawList(all) {
     else if (day === yesterday) closedYesterday.push(o);
     else otherClosed.push(o);
   }
-  const section = (id, title, date, orders) => {
-    if (q && !orders.length) return '';
-    const day = date.toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' });
-    const count = orders.length;
-    const net = orders.reduce((total, o) => total + (o.status === 'closed' ? orderNet(o) : 0), 0);
-    return `<section class="closed-day" id="${id}" aria-labelledby="${id}-title">
-      <header class="closed-day-head">
-        <div><h2 id="${id}-title">${title}</h2>
-          <div class="muted">${day} · ${count} ${plural(count, 'заявка', 'заявки', 'заявок')}</div></div>
-        <div class="closed-day-sum"><div class="muted">${q ? 'Чистыми по поиску' : 'Чистыми'}</div>
-          <b class="${net < 0 ? 'neg' : net > 0 ? 'pos' : ''}">${money(net)}</b></div>
-      </header>
-      ${count ? `<div class="list">${orders.map(orderListItem).join('')}</div>` : ''}
-    </section>`;
+  const section = (id, title, date, orders) => ({
+    orders,
+    mount() {
+      const day = date.toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' });
+      const count = orders.length;
+      const net = orders.reduce((total, o) => total + (o.status === 'closed' ? orderNet(o) : 0), 0);
+      el.insertAdjacentHTML('beforeend', `<section class="closed-day" id="${id}" aria-labelledby="${id}-title">
+        <header class="closed-day-head">
+          <div><h2 id="${id}-title">${title}</h2>
+            <div class="muted">${day} · ${count} ${plural(count, 'заявка', 'заявки', 'заявок')}</div></div>
+          <div class="closed-day-sum"><div class="muted">${q ? 'Чистыми по поиску' : 'Чистыми'}</div>
+            <b class="${net < 0 ? 'neg' : 'pos'}">${money(net)}</b></div>
+        </header>
+        ${count ? '<div class="list"></div>' : ''}
+      </section>`);
+      return el.lastElementChild.querySelector('.list');
+    },
+  });
+  const groups = [{ orders: active }];
+  if (!q || closedToday.length) groups.push(section('closed-today', 'Закрыто сегодня', now, closedToday));
+  if (!q || closedYesterday.length) groups.push(section('closed-yesterday', 'Закрыто вчера', previousDay, closedYesterday));
+  if (otherClosed.length) groups.push({
+    orders: otherClosed,
+    mount() {
+      el.insertAdjacentHTML('beforeend', '<h2 class="sec-h">Остальные закрытые</h2>');
+      return el;
+    },
+  });
+  renderOrderPages(el, groups);
+}
+
+function renderOrderPages(el, groups) {
+  el.textContent = '';
+  let group = 0;
+  let offset = 0;
+  let container = el;
+  const addPage = () => {
+    let remaining = ORDER_PAGE_SIZE;
+    while (group < groups.length) {
+      const { orders, mount } = groups[group];
+      if (!remaining && orders.length) break;
+      if (!offset) container = mount ? mount() : el;
+      const page = orders.slice(offset, offset + remaining);
+      if (page.length) container.insertAdjacentHTML('beforeend', page.map(orderListItem).join(''));
+      offset += page.length;
+      remaining -= page.length;
+      if (offset < orders.length) break;
+      group++;
+      offset = 0;
+    }
   };
-  el.innerHTML = active.map(orderListItem).join('') +
-    section('closed-today', 'Закрыто сегодня', now, closedToday) +
-    section('closed-yesterday', 'Закрыто вчера', previousDay, closedYesterday) +
-    (otherClosed.length ? `<h2 class="sec-h">Остальные закрытые</h2>${otherClosed.map(orderListItem).join('')}` : '');
+  addPage();
+  if (group === groups.length) return;
+  const end = $('#ordersEnd', view);
+  const observer = new IntersectionObserver((entries) => {
+    if (orderListObserver !== observer || !entries.some((entry) => entry.isIntersecting)) return;
+    addPage();
+    if (group === groups.length) stopOrderPaging();
+    else {
+      // При быстрой прокрутке низ списка может остаться видимым после добавления порции.
+      observer.unobserve(end);
+      observer.observe(end);
+    }
+  }, { rootMargin: '0px 0px 350px' });
+  orderListObserver = observer;
+  observer.observe(end);
 }
 
 function orderListItem(o) {
@@ -661,8 +718,8 @@ async function renderOrderForm(id, warrantyFromId) {
       <div class="addr-row">
         <div class="field"><label for="orderAddress">Улица, дом</label><input class="input" id="orderAddress" name="address" value="${esc(v.address)}" placeholder="Начните вводить улицу"></div>
         <div class="field"><label for="orderApt">Кв.</label><input class="input" id="orderApt" name="apt" value="${esc(v.apt)}" inputmode="numeric" aria-label="Квартира"></div>
-      </div>`;
-  const addressHint = '<div id="addrHint"></div>';
+      </div>
+      <div id="pastVisit" class="past-visit" role="status"></div>`;
   const nameField = `
       <div class="field"><label for="orderName">Имя</label><input class="input" id="orderName" name="name" value="${esc(v.name)}" autocapitalize="words"></div>`;
   const problemField = `
@@ -689,8 +746,8 @@ async function renderOrderForm(id, warrantyFromId) {
     <form id="f" autocomplete="off">
       <div class="client-hint warn" id="wbanner" ${v.isWarranty ? '' : 'hidden'}>${src ? `Заявка по гарантии к №${src.num}${src.warrantyDays ? ' (гарантия ' + warrantyText(src) + ')' : ''}` : (v.isWarranty ? 'Заявка по гарантии' : '')}</div>
       ${!o && !src ? '<div class="field"><button type="button" class="btn sec" id="pasteOrder">📋 Вставить сообщение</button></div>' : ''}
-      ${o ? phoneField + addressFields + addressHint + addressDetails + nameField + deviceFields + problemField + visitField
-        : addressFields + addressDetails + addressHint + nameField + problemField + phoneField + visitField + deviceFields}
+      ${o ? phoneField + addressFields + addressDetails + nameField + deviceFields + problemField + visitField
+        : addressFields + addressDetails + nameField + problemField + phoneField + visitField + deviceFields}
       <div class="field"><label>Заметки</label><textarea class="input" name="notes">${esc(v.notes)}</textarea></div>
       <div class="field"><label>Тип заявки <span class="muted" id="kindNote"></span></label>
         <div class="chips" id="kind">${KINDS.map(([k, t]) => `<button type="button" class="chip ${kindOf(v) === k ? 'on' : ''}" data-v="${k}">${t}</button>`).join('')}</div></div>
@@ -728,7 +785,7 @@ async function renderOrderForm(id, warrantyFromId) {
   $('#moreAddr').onclick = () => { $('#addrMore').hidden = false; $('#moreAddr').hidden = true; $('[name=entrance]').focus(); };
 
   const { address: addressIn, apt: aptIn, entrance: entranceIn, floor: floorIn } = form.elements;
-  const addressHintBox = $('#addrHint', form);
+  const pastVisit = $('#pastVisit', form);
   const entranceHintBox = $('#entHint', form);
   const sameHouse = (a, b) => {
     const key = orderAddressKey(a);
@@ -736,23 +793,29 @@ async function renderOrderForm(id, warrantyFromId) {
   };
   const aptKey = (value) => orderApartmentKey(value) || String(value || '').trim().toLowerCase();
   let hintedFor = keepsDraft ? v.hintedFor || null : null;
-  let entTimer, entSeq = 0;
-  const showEntHint = () => {
-    const seq = ++entSeq;
-    clearTimeout(entTimer);
+  let addrTimer, addrSeq = 0;
+  const showAddressHints = () => {
+    const seq = ++addrSeq;
+    clearTimeout(addrTimer);
     entranceHintBox.innerHTML = '';
     const address = addressIn.value.trim();
     const apt = aptIn.value.trim();
-    if (!address || !apt || (entranceIn.value.trim() && floorIn.value.trim())) return;
-    const isCurrent = () => form.isConnected && !saving && seq === entSeq &&
+    const apartment = orderApartmentKey(apt);
+    const house = apartment && orderAddressKey(address);
+    if (!house) return;
+    const isCurrent = () => form.isConnected && !saving && seq === addrSeq &&
       addressIn.value.trim() === address && aptIn.value.trim() === apt;
-    entTimer = setTimeout(async () => {
+    addrTimer = setTimeout(async () => {
       if (!isCurrent()) return;
       let suggestion;
       try {
-        const history = (await dbAll('orders')).filter((x) => x.id !== v.id);
+        const history = await dbAll('orders');
         if (!isCurrent()) return;
-        suggestion = await guessEntrance(address, apt, history);
+        const houseOrders = history.filter((x) => x.id !== v.id && orderAddressKey(x.address) === house);
+        const visited = houseOrders.some((x) => (x.status === 'closed' || x.status === 'refused') && orderApartmentKey(x.apt) === apartment);
+        pastVisit.textContent = visited ? 'Вы уже здесь были' : '';
+        if (entranceIn.value.trim() && floorIn.value.trim()) return;
+        suggestion = await guessEntrance(address, apartment, houseOrders);
       } catch (err) { return; }
       if (!suggestion || !isCurrent()) return;
       const entrance = String(suggestion.entrance || '');
@@ -779,7 +842,7 @@ async function renderOrderForm(id, warrantyFromId) {
           hintedFor[input.name] = value;
         }
         setAddrMore();
-        showEntHint();
+        entranceHintBox.innerHTML = '';
         saveDraft();
       };
     }, 250);
@@ -791,19 +854,19 @@ async function renderOrderForm(id, warrantyFromId) {
       }
       hintedFor = null;
     }
-    addressHintBox.innerHTML = '';
-    showEntHint();
+    pastVisit.textContent = '';
+    showAddressHints();
   };
   for (const input of [addressIn, aptIn]) input.addEventListener('input', onPlaceInput);
   for (const input of [entranceIn, floorIn]) input.addEventListener('input', () => {
     if (hintedFor) delete hintedFor[input.name];
-    showEntHint();
+    showAddressHints();
   });
-  showEntHint();
+  showAddressHints();
 
   // Тип заявки. У новой: клиент уже был — «Повторная» ставится сама (можно переключить)
   let kind = kindOf(v);
-  let kindAuto = v.kindAuto || '';             // '' — выбрано руками или по умолчанию; 'phone' / 'flat' — поставлено само
+  let kindAuto = v.kindAuto || '';
   let kindTouched = !!o || !!src || !!v.kindTouched;
   const setKind = (k, auto) => {
     kind = k; kindAuto = auto || ''; if (!auto) kindTouched = true;
@@ -816,11 +879,7 @@ async function renderOrderForm(id, warrantyFromId) {
   $$('#kind .chip').forEach((c) => c.onclick = () => setKind(c.dataset.v));
   if (kindAuto && kind === 'repeat') $('#kindNote').textContent = '— клиент уже был, отмечено само';
   const autoRepeat = (why) => { if (!kindTouched && kind === 'new') setKind('repeat', why); };
-  const visited = (x) => x.status === 'closed' || x.status === 'refused';   // мастер у клиента был
-
-  // Подсказки адреса: квартиры, где уже были, + справочник улиц
-  attachAddressSuggest($('[name=address]'), async () => (await dbAll('orders'))
-    .filter((x) => x.address && x.id !== v.id).sort((a, b) => b.createdAt - a.createdAt), (po) => pickFlat(po));
+  attachAddressSuggest(addressIn);
 
   // Пересечения по времени
   const visitIn = $('[name=visitAt]');
@@ -915,74 +974,7 @@ async function renderOrderForm(id, warrantyFromId) {
   phoneIn.addEventListener('input', showClient);
   if (src || (keepsDraft && phoneIn.value)) showClient();
 
-  // Выбрали квартиру, где уже были: адрес подставлен, ниже — кто там был; вбить как новую или как гарантию
   const setAddrMore = () => { if ($('[name=entrance]').value || $('[name=floor]').value) { $('#addrMore').hidden = false; $('#moreAddr').hidden = true; } };
-  async function pickFlat(po) {
-    const address = addressIn.value;
-    const previousApt = aptIn.value;
-    const selectedApt = aptKey(po.apt);
-    const same = (await dbAll('orders')).filter((x) => x.id !== v.id && sameHouse(String(x.address || ''), po.address) &&
-        aptKey(x.apt) === selectedApt)
-      .sort((a, b) => b.createdAt - a.createdAt);
-    if (!form.isConnected || addressIn.value !== address || aptIn.value !== previousApt) return;
-    const l = po;
-    aptIn.value = l.apt || '';
-    for (const input of [entranceIn, floorIn]) {
-      const values = new Set([l, ...same].map((x) => String(x[input.name] || '').trim()).filter(Boolean));
-      input.value = values.size === 1 ? [...values][0] : '';
-    }
-    hintedFor = null;
-    onPlaceInput();
-    setAddrMore();
-    saveDraft();
-    const w = same.find(onWarranty);
-    // Ремонты в этой квартире: сначала тот, что на гарантии, потом свежие
-    const repairs = same.filter((x) => x.status === 'closed').sort((a, b) => (b === w) - (a === w));
-    const lastRepair = repairs[0];
-    // Разные жильцы (другой телефон или имя) — пусть мастер выберет, к какому ремонту гарантия
-    const who = (x) => digits(x.phone).slice(-10) || _norm(x.name);
-    const manyClients = new Set(repairs.map(who)).size > 1;
-    const box = $('#addrHint');
-    box.innerHTML = `<div class="client-hint${w ? ' warn' : ''}">
-      <b>${l.apt ? 'Кв. ' + esc(l.apt) + ' — ' : ''}здесь уже были</b>${same.length > 1 ? ' (заявок: ' + same.length + ')' : ''}:
-      ${esc([l.name || 'без имени', l.phone].filter(Boolean).join(', '))}
-      <span class="muted">· №${l.num}, ${esc(fmtDate(l.createdAt, false))}${l.device ? ', ' + esc(l.device.toLowerCase()) : ''}${l.model ? ' ' + esc(l.model) : ''} — ${esc(STATUS[l.status].toLowerCase())}</span>
-      ${w ? `<br><b>На гарантии до ${esc(new Date(warEndOf(w)).toLocaleDateString('ru-RU'))}</b> — №${w.num}${w.workDone ? ': ' + esc(w.workDone) : ''}` : ''}
-      <div class="btns" style="margin-top:8px"><button type="button" class="btn sec" data-a="flatNew">Новая заявка</button>
-        ${lastRepair && !warrantyOf ? `<button type="button" class="btn sec" data-a="flatWar">${manyClients ? 'Как гарантия…' : 'Как гарантия к №' + lastRepair.num}</button>` : ''}</div></div>`;
-    // Имя, телефон и техника — всегда из одной заявки, чтобы не смешать двух жильцов
-    const fillClient = (r) => {
-      if (r.name) $('[name=name]').value = r.name;
-      if (r.phone) phoneIn.value = fmtPhone(r.phone);
-      if (r.device && device !== r.device) $$('#dev .chip').find((x) => x.dataset.v === r.device)?.click();
-      if (r.model) $('[name=model]').value = r.model;
-    };
-    $('[data-a=flatNew]', box).onclick = () => {
-      if (l.name) $('[name=name]').value = l.name;
-      if (l.phone) phoneIn.value = fmtPhone(l.phone);
-      if (!device && l.device) $$('#dev .chip').find((x) => x.dataset.v === l.device)?.click();
-      if (!$('[name=model]').value && l.model) $('[name=model]').value = l.model;
-      if (same.some(visited)) autoRepeat('flat');
-      box.innerHTML = ''; saveDraft(); showClient();
-    };
-    const fw = $('[data-a=flatWar]', box); if (fw) fw.onclick = () => {
-      if (!manyClients) return asWarranty(lastRepair);
-      box.innerHTML = `<div class="client-hint"><b>Гарантия к какому ремонту?</b> Здесь были разные клиенты.
-        <div class="btns col" style="margin-top:8px">${repairs.slice(0, 6).map((x, i) => `<button type="button" class="btn sec" data-i="${i}">
-          №${x.num} · ${esc(fmtDate(x.closedAt || x.createdAt, false))}<small>${esc([x.name || 'без имени', x.phone, [x.device, x.model].filter(Boolean).join(' ')].filter(Boolean).join(' · '))}${x === w ? ' · на гарантии' : ''}</small></button>`).join('')}</div></div>`;
-      $$('[data-i]', box).forEach((b) => b.onclick = () => asWarranty(repairs[+b.dataset.i]));
-    };
-    const asWarranty = (base) => {
-      fillClient(base);
-      warrantyOf = base.id; setKind('warranty');
-      $('#wbanner').textContent = 'Заявка по гарантии к №' + base.num + (onWarranty(base)
-        ? ' (гарантия до ' + new Date(warEndOf(base)).toLocaleDateString('ru-RU') + ')'
-        : warEndOf(base) ? ' — гарантия кончилась ' + new Date(warEndOf(base)).toLocaleDateString('ru-RU') : ' — гарантию не ставили');
-      $('#wbanner').hidden = false;
-      box.innerHTML = ''; saveDraft(); showClient();
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-    };
-  }
   // Вставили или дописали — приводим к виду +7 (965) 932-45-76
   const tidyPhone = () => { const f = fmtPhone(phoneIn.value); if (f !== phoneIn.value) { phoneIn.value = f; saveDraft(); showClient(); } };
   phoneIn.addEventListener('paste', () => setTimeout(tidyPhone, 0));
@@ -1042,7 +1034,7 @@ async function renderOrderForm(id, warrantyFromId) {
         notes.value = [notes.value.trim(), parsed.whenNote].filter(Boolean).join('\n');
       }
       if (parsed.address || parsed.apt) onPlaceInput();
-      else if (parsed.entrance || parsed.floor) showEntHint();
+      else if (parsed.entrance || parsed.floor) showAddressHints();
       setAddrMore();
       saveDraft();
       if (parsed.phone) showClient();

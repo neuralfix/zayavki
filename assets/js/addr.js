@@ -110,52 +110,26 @@ function _houseSort(a, b) {
   return na - nb || a.localeCompare(b, 'ru');
 }
 
-// Свои прошлые заявки по этому адресу — по квартирам: «Ленина 12, кв. 5 · Иванов · холодильник · №386».
-// history — заявки, свежие первыми. match получает ключ поиска и точный ключ дома.
-function _flatSuggestions(history, match, max) {
-  const out = []; const seen = new Set();
-  for (const o of history) {
-    const key = ' ' + _norm(_normalizeAvenue(o.address));
-    const house = orderAddressKey(o.address);
-    if (!match(key, house)) continue;
-    const flat = (house || key) + '|' + (orderApartmentKey(o.apt) || _norm(o.apt));
-    if (seen.has(flat)) continue;
-    seen.add(flat);
-    out.push({ text: o.address + (o.apt ? ', кв. ' + o.apt : ''), value: o.address, kind: 'history', order: o,
-      sub: ['были', o.name, o.device ? o.device.toLowerCase() : '', '№' + o.num].filter(Boolean).join(' · ') });
-    if (out.length >= max) break;
-  }
-  return out;
-}
-
-// Подсказки для текущего текста: [{ text, sub, value, kind, order? }]
-async function addressSuggestions(value, history) {
+// Улицы и дома из справочника для текущего текста.
+async function addressSuggestions(value) {
   const v = value.replace(/^\s+/, '');
-  const out = [];
-  if (_norm(v).length < 2) return out;
+  if (_norm(v).length < 2) return [];
   await loadStreets();
 
-  // Улица уже выбрана — сначала квартиры, где уже были, потом дома
+  // После выбора улицы предлагаем её дома.
   const known = _splitKnownStreet(v);
   if (known && !known.rest.includes(',')) {
-    const nv = ' ' + _norm(_normalizeAvenue(v));
-    const house = orderAddressKey(v);
-    const flats = _norm(known.rest) ? _flatSuggestions(history,
-      (k, candidate) => (house && house === candidate) || k === nv || k.startsWith(nv + ' '), 6) : [];
     const q = _norm(known.rest).replace(/^(д|дом)\s*/, '').replace(/\s+/g, '');
     const hs = known.street.houses.filter((h) => _norm(h).replace(/\s+/g, '').startsWith(q)).sort(_houseSort);
-    if (q && hs.length === 1 && _norm(hs[0]).replace(/\s+/g, '') === q) return flats; // дом уже дописан
-    return flats.concat(hs.slice(0, 8 - Math.min(flats.length, 4)).map((h) => ({ text: known.street.label + ', ' + h, sub: 'дом', value: known.street.label + ', ' + h, kind: 'house' })));
+    if (q && hs.length === 1 && _norm(hs[0]).replace(/\s+/g, '') === q) return []; // дом уже дописан
+    return hs.slice(0, 8).map((h) => {
+      const address = known.street.label + ', ' + h;
+      return { text: address, sub: 'дом', value: address, kind: 'house' };
+    });
   }
 
   const toks = _tokens(v);
-  if (!toks.length) return out;
-
-  // После запятой улицы не ищем — пишут дом/квартиру: тут нужны свои прошлые адреса
-  if (v.includes(',')) return _flatSuggestions(history, (k) => _matches(k, toks), 6);
-
-  // Пока пишут улицу — сначала улицы из справочника: выбрал, и она дописалась.
-  // Квартиры, где уже были, — ниже улиц (а после выбора улицы и дома — первыми, см. выше).
+  if (!toks.length || v.includes(',')) return [];
   const first = toks[0];
   const hits = [];
   for (const s of _streets) {
@@ -166,16 +140,12 @@ async function addressSuggestions(value, history) {
     if (hits.length > 400) break;
   }
   hits.sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2].label.localeCompare(b[2].label, 'ru'));
-  for (const [, , s] of hits.slice(0, 8)) {
-    out.push({ text: s.label, sub: s.loc === 'Уфа' ? '' : 'Уфимский р-н', value: s.label + ', ', kind: 'street' });
-  }
-  // Места под список остались — добавить квартиры, где уже были (например, адрес не из справочника)
-  if (out.length < 8) out.push(..._flatSuggestions(history, (k) => _matches(k, toks), Math.min(4, 8 - out.length)));
-  return out;
+  return hits.slice(0, 8).map(([, , s]) => ({
+    text: s.label, sub: s.loc === 'Уфа' ? '' : 'Уфимский р-н', value: s.label + ', ', kind: 'street',
+  }));
 }
 
-// Подключить подсказки к полю адреса. onPick(order) — выбрали квартиру, где уже были.
-function attachAddressSuggest(input, getHistory, onPick) {
+function attachAddressSuggest(input) {
   const field = input.closest('.field');
   field.classList.add('suggest-host');
   const list = document.createElement('div');
@@ -186,7 +156,7 @@ function attachAddressSuggest(input, getHistory, onPick) {
 
   const show = async () => {
     const my = ++seq;
-    const items = await addressSuggestions(input.value, await getHistory());
+    const items = await addressSuggestions(input.value);
     if (my !== seq) return;
     if (!items.length || document.activeElement !== input) { list.hidden = true; return; }
     list.innerHTML = items.map((it, i) => `<button type="button" data-i="${i}" class="${it.kind}">
@@ -200,7 +170,6 @@ function attachAddressSuggest(input, getHistory, onPick) {
         input.value = it.value;
         input.dispatchEvent(new Event('input', { bubbles: true }));
         if (it.kind !== 'street') { list.hidden = true; seq++; }
-        if (it.order && onPick) { onPick(it.order); return; }
         input.focus();
         const end = input.value.length; input.setSelectionRange(end, end);
       });
@@ -333,12 +302,8 @@ function orderSearchQueries(text) {
 }
 
 // { entrance, floor, src, estimated } — при противоречиях оставляем поле пустым.
-async function guessEntrance(address, apt, history) {
-  const addrKey = orderAddressKey(address);
-  const aptKey = orderApartmentKey(apt);
-  if (!addrKey || !aptKey) return null;
-  const samples = (history || []).filter((o) => orderAddressKey(o.address) === addrKey)
-    .map((o) => ({ apt: orderApartmentKey(o.apt), entrance: _entrInt(o.entrance), floor: _entrInt(o.floor) }));
+async function guessEntrance(address, aptKey, houseOrders) {
+  const samples = houseOrders.map((o) => ({ apt: orderApartmentKey(o.apt), entrance: _entrInt(o.entrance), floor: _entrInt(o.floor) }));
   const same = samples.filter((s) => s.apt === aptKey);
   if (same.some((s) => s.entrance || s.floor)) {
     const entrance = _entrRecorded(same, 'entrance');
