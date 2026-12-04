@@ -57,7 +57,7 @@ const EXP_MONTHLY = ['Реклама', DIRECT_EXPENSE, 'Колибри']; // в�
 const EXP_CATS = [...EXP_MONTHLY, 'Прочее'];
 const STATUS = { open: 'В работе', sd: 'На СД', closed: 'Закрыта', refused: 'Отказ', cancelled: 'Отмена' };
 const SD_WHAT = ['Плата', 'Модуль', 'Блок питания', 'Техника целиком'];
-const APP_VERSION = '1.51'; // вместе с version.json и CACHE в sw.js
+const APP_VERSION = '1.52'; // вместе с version.json и CACHE в sw.js
 
 const state = { filter: 'all', search: '', month: monthKey(Date.now()), sourceYear: null };
 let photoUrls = [];
@@ -1281,22 +1281,42 @@ async function rotateImage(blob, deg) {
   return out;
 }
 
+function photoTile(p) {
+  if (!p.blob) return `<button type="button" class="ph remote" data-remote="${esc(p.id)}">на Диске<br>открыть</button>`;
+  const u = URL.createObjectURL(p.blob); photoUrls.push(u);
+  return `<button type="button" class="ph" data-id="${esc(p.id)}"><img src="${u}" alt="">
+    ${p.kind === 'contract' ? '<span class="tag">договор</span>' : ''}${p.uploaded ? '' : '<span class="up">↑</span>'}</button>`;
+}
+
+function bindPhotoTile(button, o, box) {
+  button.onclick = () => openViewer(button.dataset.id, o, box)
+    .catch((e) => toast('Не удалось открыть фото: ' + e.message, 4000));
+}
+
+function showSavedPhoto(o, photo) {
+  const box = $('#photos');
+  if (box?.dataset.orderId !== o.id) return;
+  const tiles = $('.photos', box);
+  if ($(`.ph[data-id="${photo.id}"]`, tiles)) return;
+  tiles.insertAdjacentHTML('beforeend', photoTile(photo));
+  bindPhotoTile(tiles.lastElementChild, o, box);
+  tiles.hidden = false;
+  $('[data-photo-empty]', box).hidden = true;
+  $('[data-photo-pending]', box).hidden = false;
+}
+
 async function photoWidget(o, box) {
   const photos = (await dbByIndex('photos', 'orderId', o.id)).sort((a, b) => a.createdAt - b.createdAt);
+  if (!box.isConnected) return;
   box.dataset.orderId = o.id;
-  const tiles = photos.map((p) => {
-    if (!p.blob) return `<button type="button" class="ph remote" data-remote="${p.id}">на Диске<br>открыть</button>`;
-    const u = URL.createObjectURL(p.blob); photoUrls.push(u);
-    return `<button type="button" class="ph" data-id="${p.id}"><img src="${u}" alt="">
-      ${p.kind === 'contract' ? '<span class="tag">договор</span>' : ''}${p.uploaded ? '' : '<span class="up">↑</span>'}</button>`;
-  }).join('');
   box.innerHTML = `
-    ${photos.length ? `<div class="photos">${tiles}</div>` : '<div class="note">Фото пока нет</div>'}
+    <div class="photos" ${photos.length ? '' : 'hidden'}>${photos.map(photoTile).join('')}</div>
+    <div class="note" data-photo-empty ${photos.length ? 'hidden' : ''}>Фото пока нет</div>
     <div class="add-ph">
       <label>📷 Камера<input type="file" accept="image/*" capture="environment"></label>
       <label>🖼 Галерея<input type="file" accept="image/*" multiple></label></div>
     <label class="link small add-file">Галерея не открывает фото? Выбрать файлом<input type="file" multiple hidden></label>
-    ${photos.some((p) => !p.uploaded && p.blob) ? '<div class="note" style="margin-top:6px">↑ — ещё не отправлено на Диск</div>' : ''}`;
+    <div class="note" style="margin-top:6px" data-photo-pending ${photos.some((p) => !p.uploaded && p.blob) ? '' : 'hidden'}>↑ — ещё не отправлено на Диск</div>`;
   $$('input[type=file]', box).forEach((inp) => inp.onchange = async () => {
     // из «Папок» можно выбрать что угодно — берём только картинки
     const files = [...inp.files].filter((f) => /^image\//.test(f.type) || /\.(jpe?g|png|webp|heic|heif)$/i.test(f.name));
@@ -1311,20 +1331,20 @@ async function photoWidget(o, box) {
         const blob = await compressImage(f, 2000, 0.8, true).catch(() => null);
         if (!blob) continue;
         const id = uid();
-        await dbPut('photos', { id, orderId: o.id, kind: 'extra', blob, blobRevision: id, createdAt: Date.now(), uploaded: 0 });
+        const photo = { id, orderId: o.id, kind: 'extra', blob, blobRevision: id, createdAt: Date.now(), uploaded: 0 };
+        await dbSavePhoto(photo);
         ids.push(id);
+        showSavedPhoto(o, photo);
       }
     } catch (e) { error = e.message; }
     const message = ids.length ? 'Фото сохранено: ' + ids.length : 'Не удалось добавить фото';
     toast(message + (error ? ' · ' + error : picked > ids.length ? ' · пропущено файлов: ' + (picked - ids.length) : ''), 4000);
     if (ids.length) {
       changed();
-      if (box.isConnected) await photoWidget(o, box);
       autoPlateAfterAdd(o.id, ids);
     }
   });
-  $$('.ph[data-id]', box).forEach((b) => b.onclick = () =>
-    openViewer(b.dataset.id, o, box).catch((e) => toast('Не удалось открыть фото: ' + e.message, 4000)));
+  $$('.ph[data-id]', box).forEach((b) => bindPhotoTile(b, o, box));
   $$('.ph[data-remote]', box).forEach((b) => b.onclick = async () => {
     b.disabled = true; b.textContent = 'Загружаю…';
     try { await fetchPhoto(b.dataset.remote, askCopyPassword); await photoWidget(o, box); } catch (e) { toast(e.message); b.disabled = false; b.innerHTML = 'на Диске<br>открыть'; }
@@ -1563,6 +1583,9 @@ async function openViewer(photoId, o, box, fromHistory = false) {
     } catch (e) { if (current()) toast(e.message || 'Не получилось прочитать', 4000); }
     finally { if (reading === job) cancelReading(); }
   };
+  requestAnimationFrame(() => {
+    if (!closing && !closed) preparePhotoOcr().catch(() => {});
+  });
 }
 
 function plateDialog(r, cur, curDevice, onOpen) {

@@ -4,7 +4,7 @@
 
 const OCR_BASE = new URL('vendor/ocr/', location.href).href;
 const OCR_FILES = ['tesseract.min.js', 'worker.min.js', 'tesseract-core-simd-lstm.wasm.js', 'eng.traineddata.gz', 'rus.traineddata.gz'];
-let _ocrWorker = null;
+let _ocrWorkerPromise = null;
 let _ocrProgress = null;
 let _localOcrQueue = Promise.resolve();
 
@@ -23,15 +23,32 @@ function _loadScript(src) {
   });
 }
 
-async function _getOcrWorker() {
-  if (_ocrWorker) return _ocrWorker;
-  if (!window.Tesseract) await _loadScript(OCR_BASE + 'tesseract.min.js');
-  _ocrWorker = await Tesseract.createWorker('eng+rus', 1, {
-    workerPath: OCR_BASE + 'worker.min.js', corePath: OCR_BASE, langPath: OCR_BASE, workerBlobURL: false,
-    logger: (m) => _ocrProgress && _ocrProgress(m),
-  });
-  await _ocrWorker.setParameters({ tessedit_pageseg_mode: '11', preserve_interword_spaces: '1' }); // разрозненный текст наклейки
-  return _ocrWorker;
+function _getOcrWorker() {
+  if (!_ocrWorkerPromise) {
+    _ocrWorkerPromise = (async () => {
+      if (!window.Tesseract) await _loadScript(OCR_BASE + 'tesseract.min.js');
+      const worker = await Tesseract.createWorker('eng+rus', 1, {
+        workerPath: OCR_BASE + 'worker.min.js', corePath: OCR_BASE, langPath: OCR_BASE, workerBlobURL: false,
+        logger: (m) => _ocrProgress && _ocrProgress(m),
+      });
+      try {
+        await worker.setParameters({ tessedit_pageseg_mode: '11', preserve_interword_spaces: '1' }); // разрозненный текст наклейки
+      } catch (e) {
+        worker.terminate().catch(() => {});
+        throw e;
+      }
+      return worker;
+    })().catch((e) => {
+      _ocrWorkerPromise = null;
+      throw e;
+    });
+  }
+  return _ocrWorkerPromise;
+}
+
+async function preparePhotoOcr() {
+  const conf = await ocrCloudConf();
+  if (!conf || !navigator.onLine) await _getOcrWorker();
 }
 
 // Заранее скачать файлы распознавания, чтобы потом работало без интернета (один раз, в фоне)

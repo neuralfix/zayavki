@@ -42,6 +42,16 @@ const dbDel = async (n, k) => _req((await _store(n, 'readwrite')).delete(k));
 const dbClear = async (n) => _req((await _store(n, 'readwrite')).clear());
 const dbByIndex = async (n, i, v) => _req((await _store(n)).index(i).getAll(v));
 
+async function dbSavePhoto(photo) {
+  const store = await _store('photos', 'readwrite');
+  return new Promise((resolve, reject) => {
+    const tx = store.transaction;
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error || new Error('Фото не сохранилось'));
+    store.put(photo);
+  });
+}
+
 // Заменить заявки, расходы и фото одной операцией: либо всё целиком, либо ничего (старые данные остаются).
 async function dbReplaceAll(data, meta) {
   const d = await openDB();
