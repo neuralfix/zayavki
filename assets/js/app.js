@@ -57,7 +57,7 @@ const EXP_MONTHLY = ['Реклама', DIRECT_EXPENSE, 'Колибри']; // в�
 const EXP_CATS = [...EXP_MONTHLY, 'Прочее'];
 const STATUS = { open: 'В работе', sd: 'На СД', closed: 'Закрыта', refused: 'Отказ', cancelled: 'Отмена' };
 const SD_WHAT = ['Плата', 'Модуль', 'Блок питания', 'Техника целиком'];
-const APP_VERSION = '1.52'; // вместе с version.json и CACHE в sw.js
+const APP_VERSION = '1.53'; // вместе с version.json и CACHE в sw.js
 
 const state = { filter: 'all', search: '', month: monthKey(Date.now()), sourceYear: null };
 let photoUrls = [];
@@ -553,6 +553,7 @@ function visitPicker(order) {
 
 function bindVisitPicker(picker, onTimeChange) {
   const monday = new Date();
+  const today = toDateInput(monday);
   const year = monday.getFullYear();
   monday.setHours(12, 0, 0, 0);
   monday.setDate(monday.getDate() - (monday.getDay() + 6) % 7);
@@ -582,11 +583,14 @@ function bindVisitPicker(picker, onTimeChange) {
       button.classList.toggle('on', current);
       button.setAttribute('aria-pressed', String(current));
     });
-    days.innerHTML = week(offset).map((day) => `
-      <button type="button" data-visit-date="${toDateInput(day)}" aria-label="${visitDayText(day, day.getFullYear() !== year)}">
+    days.innerHTML = week(offset).map((day) => {
+      const date = toDateInput(day);
+      return `
+      <button type="button" data-visit-date="${date}"${date === today ? ' aria-current="date"' : ''} aria-label="${visitDayText(day, day.getFullYear() !== year)}">
         <span>${day.toLocaleDateString('ru-RU', { weekday: 'short' })}</span>
         <span>${day.toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit' })}</span>
-      </button>`).join('');
+      </button>`;
+    }).join('');
     updateSelection();
   };
   const setValue = (next) => {

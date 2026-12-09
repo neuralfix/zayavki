@@ -219,6 +219,8 @@ textarea.input { min-height: 72px; resize: vertical; }
 .visit-week-days button span:first-child { text-transform: capitalize; }
 .visit-week-days button span:last-child { color: var(--muted); font-size: 11px; }
 .visit-week-days button[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-2); color: var(--accent); }
+.visit-week-days button[aria-current="date"] { border: 2px dashed var(--accent); }
+.visit-week-days button[aria-current="date"] span:last-child { color: var(--accent); font-weight: 750; }
 .visit-date-selection { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 32px; }
 .visit-date-selection .visit-date-caption { margin: 4px 0; }
 .visit-time-field { margin-top: 4px; }
