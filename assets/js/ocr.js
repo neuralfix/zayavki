@@ -61,9 +61,9 @@ async function prefetchOcr() {
 }
 
 // Фото → холст в оттенках серого. mode 'bw' — ещё и чёрно-белый с лёгким сглаживанием (для мутных фото).
-async function _plateCanvas(blob, rotate, mode, maxSide = 2200) {
+async function _plateCanvas(blob, rotate, mode) {
   const bmp = await createImageBitmap(blob);
-  const k = Math.min(1, maxSide / Math.max(bmp.width, bmp.height));
+  const k = Math.min(1, 2200 / Math.max(bmp.width, bmp.height));
   const w = Math.round(bmp.width * k); const h = Math.round(bmp.height * k);
   const c = document.createElement('canvas');
   const turn = rotate === 90 || rotate === 270;
@@ -263,14 +263,13 @@ async function _jpegBase64(blob) {
   return c.toDataURL('image/jpeg', 0.88).split(',')[1];
 }
 
-async function cloudOcrText(blob, conf, { signal, beforeSend } = {}) {
+async function cloudOcrText(blob, conf, { signal } = {}) {
   const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), 40000);
   const abort = () => ctrl.abort();
   signal?.addEventListener('abort', abort, { once: true });
   try {
     signal?.throwIfAborted();
     const image = await _jpegBase64(blob);
-    if (beforeSend && !(await beforeSend())) return null;
     signal?.throwIfAborted();
     const r = await fetch(conf.url, { method: 'POST', signal: ctrl.signal,
       headers: { 'Content-Type': 'application/json', 'X-App-Key': conf.key },
@@ -341,111 +340,4 @@ async function _readLocal(blob, onStep, signal) {
     }
     return best;
   } finally { _ocrProgress = null; }
-}
-
-// ---------- Пачкой: модели для старых заявок ----------
-// Каждое фото сначала читается прямо в телефоне, без интернета. В Яндекс уходит только то, что похоже
-// на шильдик и не похоже на договор, квитанцию или запчасть. Сомнение — не отправляем.
-const LAT2CYR = { A: 'А', B: 'В', E: 'Е', K: 'К', M: 'М', H: 'Н', O: 'О', P: 'Р', C: 'С', T: 'Т', X: 'Х', Y: 'У' };
-const SCAN_PRIVATE = /(ДОГОВОР|ЗАКАЗЧИК|ИСПОЛНИТЕЛ|ПАСПОРТ|ПОДПИС|(^|[^А-ЯЁ])Ф\.?\s?И\.?\s?О(?![А-ЯЁ])|КВИТАНЦ|СТОИМОСТ|ИТОГО|НАРЯД|КЛИЕНТ|ГАРАНТИЙН|ПОТРЕБИТЕЛ|ОПЛАТ|АКТ\s+ВЫП|ФАМИЛИ|ПРОЖИВА|ТЕЛЕФОН|ТЕЛ\.)/;
-// Признаки адреса и имени с отчеством. Шильдик с адресом завода тоже пропустится — так безопаснее.
-const SCAN_ADDR = /(^|[^А-ЯЁ])(УЛ\.|УЛИЦА|КВ\.|КВАРТИР|ПОДЪЕЗД|ЭТАЖ|ДОМ\s*\d|Д\.\s*\d|ПР-?Т|ПРОСПЕКТ|ПЕР\.|ПЕРЕУЛОК|МКР|МИКРОРАЙОН)/;
-const SCAN_PATRONYMIC = /[А-ЯЁ]{3,}(ОВИЧ|ЕВИЧ|ОВНА|ЕВНА|ИЧНА|ИНИЧНА)(?![А-ЯЁ])/;
-const SCAN_PHONES = [
-  /(\+7|8)\D{0,3}9\d\d\D{0,3}\d{3}\D{0,2}\d{2}\D{0,2}\d{2}/,
-  // Городской телефон Уфы с кодом 347 или отдельный местный номер в формате 123-45-67.
-  /(?:^|[^\p{L}\d–—-])(?:(?:\+7|8)[\s–—-]*)?(?:\(\s*347\s*\)|347)[\s–—-]*\d{3}[\s–—-]*\d{2}[\s–—-]*\d{2}(?![\p{L}\d–—-])/u,
-  /(?:^|[^\p{L}\d–—-])\d{3}\s*[-–—]\s*\d{2}\s*[-–—]\s*\d{2}(?![\p{L}\d–—-])/u,
-];
-const SCAN_PART = /(COMPRESSOR|КОМПРЕССОР|EMBRACO|DANFOSS|SECOP|JIAXIPERA|HUAYI|DONPER|CUBIGEL|TECUMSEH|WANBAO|\bLBP\b|\bHBP\b|THERMOSTAT|ТЕРМОСТАТ|RANCO|\bATEA\b|\bRELAY\b|(^|[^А-ЯЁ])РЕЛЕ(?![А-ЯЁ])|\bPCB\b|WELLING|NIDEC|ASKOLL|LEILI|HANYU|PLASET|ТАЙМЕР)/i; // наклейки компрессора, насоса, мотора, платы
-const SCAN_PLATE = [OCR_KEY, OCR_TYPE_KEY, /\d\s?(V|В)\b|VAC|~\s?\d/i, /\d\s?(HZ|ГЦ)/i, /\d\s?(W|ВТ|KW|КВТ)\b/i, /\d\s?(KG|КГ)\b/i,
-  /R-?(600|134|12)A?\b/i, /(ХЛАДАГЕНТ|REFRIGERANT|КЛИМАТИЧ|CLIMAT|КЛАСС|CLASS)/i, /(MADE IN|СДЕЛАНО|ИЗГОТОВ|PRODUCED)/i, OCR_DEVICE,
-  /(НАПРЯЖ|ЧАСТОТ|МОЩНОСТ|ПОТРЕБЛ|ОБ[ЪЬ]?[ЕЁ]М|VOLUME|WEIGHT|ИЗОЛЯЦ|SERIAL|СЕРИЙН|S\/N)/i];
-
-// private — похоже на договор/документ клиента; part — наклейка запчасти; plate — шильдик техники
-function screenPlate(text) {
-  const t = String(text || '');
-  const cyr = t.toUpperCase().replace(/[ABEKMHOPCTXY]/g, (ch) => LAT2CYR[ch]);
-  if (SCAN_PRIVATE.test(cyr) || SCAN_ADDR.test(cyr) || SCAN_PATRONYMIC.test(cyr) || SCAN_PHONES.some((re) => re.test(t))) {
-    return { kind: 'private', n: 0 };
-  }
-  if (SCAN_PART.test(t) || SCAN_PART.test(cyr)) return { kind: 'part', n: 0 };
-  const n = SCAN_PLATE.filter((re) => re.test(t)).length + (plateCandidates(t).brand ? 1 : 0);
-  return { kind: n >= 2 ? 'plate' : 'none', n };
-}
-
-// Проверка в телефоне. Фото могло быть снято боком — смотрим и повёрнутым.
-async function _screenLocal(blob) {
-  const w = await _getOcrWorker();
-  let best = { kind: 'none', n: 0 };
-  for (const rot of [0, 90, 270]) {
-    const { data } = await w.recognize(await _plateCanvas(blob, rot, null, 1400));
-    const v = screenPlate(data.text);
-    if (v.kind === 'private' || v.kind === 'part') return v;   // хоть в одном повороте похоже на договор — не отправляем
-    if (v.n > best.n) best = v;
-    if (rot === 0 && v.n >= 3) return v;                        // явный шильдик — дальше не крутим
-  }
-  return best.n >= 2 ? { kind: 'plate', n: best.n } : { kind: 'none', n: best.n };
-}
-
-// ---------- Шильдик сразу при добавлении фото ----------
-// Новые фото заявки, где нет модели или вида техники: телефон сам ищет среди них шильдик (договоры
-// и прочее отсеиваются ещё в телефоне), найденный читает Яндекс. Записывается только пустое.
-let _autoPlateQueue = Promise.resolve();
-function autoPlateOnAdd(orderId, photoIds, onStep) {
-  const run = _autoPlateQueue.then(() => _autoPlate(orderId, photoIds, onStep));
-  _autoPlateQueue = run.catch(() => null);
-  return run;
-}
-
-async function _autoPlate(orderId, photoIds, onStep) {
-  const conf = await ocrCloudConf();
-  if (!conf || !navigator.onLine || (await getMeta('autoPlate')) === false) return null;
-  const o0 = await dbGet('orders', orderId);
-  if (!o0 || ((o0.model || '').trim() && o0.device)) return null;
-  const got = {};
-  for (const pid of photoIds) {
-    const p = await dbGet('photos', pid);
-    if (!p || !p.blob) continue;
-    onStep && onStep('Ищу шильдик на фото…');
-    const v = await queueLocalOcr(() => _screenLocal(p.blob));
-    if (v.kind !== 'plate') continue;
-    // Настройки или фото могли измениться, пока телефон читал снимок или готовил его к отправке.
-    const maySend = async () => {
-      const [enabled, current, order, cfg] = await Promise.all([
-        getMeta('autoPlate'), dbGet('photos', pid), dbGet('orders', orderId), ocrCloudConf(),
-      ]);
-      return navigator.onLine && enabled !== false && current?.blob && current.orderId === orderId &&
-        current.blobRevision === p.blobRevision && order && !((order.model || '').trim() && order.device) &&
-        cfg?.url === conf.url && cfg.key === conf.key;
-    };
-    if (!(await maySend())) continue;
-    onStep && onStep('Читаю шильдик…');
-    const text = await cloudOcrText(p.blob, conf, { beforeSend: maySend });
-    if (screenPlate(text).kind !== 'plate') continue;
-    const r = plateCandidates(text);
-    const sure = r.models.length && (r.brand || OCR_KEY.test(text) || OCR_TYPE_KEY.test(text));
-    let filled = false;
-    const o = await dbUpdateOrder(orderId, (current) => {
-      if (!current.device && r.device) {
-        current.device = r.device;
-        current.deviceAuto = true;
-        got.device = current.device;
-        filled = true;
-      }
-      if (!(current.model || '').trim() && sure) {
-        current.model = plateLabel(r.brand, r.models[0]);
-        current.modelAuto = true;
-        got.model = current.model;
-        filled = true;
-      }
-      if (!filled) return null;
-      current.updatedAt = Date.now();
-      return current;
-    });
-    if (!o) return null;
-    if (filled) await markDirty();
-    if ((o.model || '').trim() && o.device) break;   // всё заполнено — остальные фото не нужны
-  }
-  return got.device || got.model ? got : null;
 }

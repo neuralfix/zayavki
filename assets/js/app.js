@@ -57,7 +57,7 @@ const EXP_MONTHLY = ['Реклама', DIRECT_EXPENSE, 'Колибри']; // в�
 const EXP_CATS = [...EXP_MONTHLY, 'Прочее'];
 const STATUS = { open: 'В работе', sd: 'На СД', closed: 'Закрыта', refused: 'Отказ', cancelled: 'Отмена' };
 const SD_WHAT = ['Плата', 'Модуль', 'Блок питания', 'Техника целиком'];
-const APP_VERSION = '1.53'; // вместе с version.json и CACHE в sw.js
+const APP_VERSION = '1.54'; // вместе с version.json и CACHE в sw.js
 
 const state = { filter: 'all', search: '', month: monthKey(Date.now()), sourceYear: null };
 let photoUrls = [];
@@ -1327,7 +1327,7 @@ async function photoWidget(o, box) {
     const picked = inp.files.length; inp.value = '';
     if (!files.length) { if (picked) toast('Это не фото'); return; }
     toast('Сохраняю фото…');
-    const ids = [];
+    let saved = 0;
     let error = '';
     try {
       for (const f of files) {
@@ -1337,16 +1337,13 @@ async function photoWidget(o, box) {
         const id = uid();
         const photo = { id, orderId: o.id, kind: 'extra', blob, blobRevision: id, createdAt: Date.now(), uploaded: 0 };
         await dbSavePhoto(photo);
-        ids.push(id);
+        saved++;
         showSavedPhoto(o, photo);
       }
     } catch (e) { error = e.message; }
-    const message = ids.length ? 'Фото сохранено: ' + ids.length : 'Не удалось добавить фото';
-    toast(message + (error ? ' · ' + error : picked > ids.length ? ' · пропущено файлов: ' + (picked - ids.length) : ''), 4000);
-    if (ids.length) {
-      changed();
-      autoPlateAfterAdd(o.id, ids);
-    }
+    const message = saved ? 'Фото сохранено: ' + saved : 'Не удалось добавить фото';
+    toast(message + (error ? ' · ' + error : picked > saved ? ' · пропущено файлов: ' + (picked - saved) : ''), 4000);
+    if (saved) changed();
   });
   $$('.ph[data-id]', box).forEach((b) => bindPhotoTile(b, o, box));
   $$('.ph[data-remote]', box).forEach((b) => b.onclick = async () => {
@@ -1354,17 +1351,6 @@ async function photoWidget(o, box) {
     try { await fetchPhoto(b.dataset.remote, askCopyPassword); await photoWidget(o, box); } catch (e) { toast(e.message); b.disabled = false; b.innerHTML = 'на Диске<br>открыть'; }
   });
   restorePhotoViewer(box);
-}
-
-// Добавили фото, а модели или вида техники нет — ищем шильдик сами, в фоне. Записанное видно сразу.
-function autoPlateAfterAdd(orderId, ids) {
-  let said = false;
-  autoPlateOnAdd(orderId, ids, (t) => { if (!said) { said = true; toast(t, 2500); } }).then((got) => {
-    if (!got) return;
-    toast('С шильдика записано: ' + [got.device, got.model].filter(Boolean).join(', '), 5000);
-    changed();
-    if (location.hash === '#/order/' + orderId) route();   // на форме закрытия не перерисовываем — там вводят суммы
-  }).catch((e) => toast('Шильдик не прочитан: ' + e.message, 5000));
 }
 
 // Просмотр фото занимает отдельный шаг истории. «Вперёд» восстанавливает тот же снимок.
@@ -2187,7 +2173,6 @@ async function renderSettings() {
   const visitHours = Number(await getMeta('visitHours')) || 1.5;
   const ocrUrl = (await getMeta('ocrUrl')) || '';
   const ocrKey = (await getMeta('ocrKey')) || '';
-  const autoPlate = (await getMeta('autoPlate')) !== false;
   const st = await streetsInfo().catch(() => null);
   const stChecked = await getMeta('streetsCheckedAt');
   const fmtDay = (d) => (d ? d.split('-').reverse().join('.') : 'старая, без даты');
@@ -2218,8 +2203,8 @@ async function renderSettings() {
       <p class="note">После этого удалите архив из телефона: он не зашифрован.</p>
     </div>` : ''}
     <details class="card fold" data-fold="ocr" ${foldAttr('ocr')}><summary><h2>Считывание шильдиков</h2></summary>
-      <p class="small" style="margin-top:0">Кнопка «Считать модель» на фото. Точно читает распознавание Яндекса через вашу функцию в Яндекс Облаке.
-        По кнопке уходит только то фото, на котором вы её нажали, — без места съёмки.</p>
+      <p class="small" style="margin-top:0">Откройте фото шильдика и нажмите «Считать модель».
+        Если настроено распознавание Яндекса, в Яндекс Облако отправится только выбранное фото без данных о месте съёмки.</p>
       <div class="field"><label>Ссылка функции</label>
         <input class="input" id="ocrUrl" inputmode="url" autocomplete="off" placeholder="https://functions.yandexcloud.net/…" value="${esc(ocrUrl)}"></div>
       <div class="field"><label>Секретный ключ <span class="muted">— тот же, что APP_KEY в функции</span></label>
@@ -2227,10 +2212,6 @@ async function renderSettings() {
         <label class="small muted show" style="display:flex;align-items:center;gap:6px;margin-top:6px"><input type="checkbox" id="ocrShow"> показать ключ
           <span id="ocrLen" style="margin-left:auto"></span></label></div>
       <div class="btns"><button class="btn" id="ocrSave">Сохранить</button><button class="btn sec" id="ocrTest">Проверить</button></div>
-      ${ocrUrl && ocrKey ? `<label class="check" style="margin-top:12px"><input type="checkbox" id="autoPlate" ${autoPlate ? 'checked' : ''}> Сразу искать шильдик в новых фото заявки</label>
-      <p class="note" style="margin-top:4px">Если в заявке нет модели или вида техники, приложение само найдёт шильдик среди добавленных фото и впишет их.
-        Каждое фото сначала читается прямо в телефоне. Договоры, квитанции, фото с адресом, именем с отчеством или номером телефона в Яндекс не уходят.
-        Это <b>снижает риск</b> отправки личных данных, но не исключает его полностью: телефон читает фото не идеально.</p>` : ''}
       <p class="note">${ocrUrl && ocrKey ? '✓ Настроено.' : 'Не настроено — тогда фото читается прямо в телефоне, но заметно хуже.'}
         Ключ хранится только в этом телефоне и на Диск не отправляется.</p>
     </details>
@@ -2291,7 +2272,6 @@ async function renderSettings() {
     } catch (err) { toast(err.message, 6000); }
     b.disabled = false; b.textContent = 'Проверить';
   };
-  const ap = $('#autoPlate'); if (ap) ap.onchange = async () => { await setMeta('autoPlate', ap.checked); toast(ap.checked ? 'Включено' : 'Выключено'); };
   $('#updStreets').onclick = async (e) => {
     const b = e.target; b.disabled = true; b.textContent = 'Проверяю…';
     try {
