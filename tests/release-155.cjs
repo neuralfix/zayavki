@@ -217,13 +217,13 @@ test('Мои заявки · локальные сценарии', async t => {
       await restoreDump(old,true);
       const original=await dbGet('orders','first'),repeat=await dbGet('orders','again'),war=await dbGet('orders','war');
       await dbUpdateOrder('first',o=>({...o,channel:'unknown'}));
-      await migrateOldOrders();
+      await migrateLegacyData();
       const dump=await buildDump();
       const backup=await readBackupFile(await fullArchive(null,()=>{}));
       await restoreDump(backup.dump,false,backup.enc);
       const safety=await dbGet('safety','last');
       const version=await getMeta('dataVersion');
-      await migrateOldOrders();
+      await migrateLegacyData();
       return [original.channel,repeat.isRepeat,repeat.channel,war.channel,dump.directBackfilled,
         safety.directBackfilled,(await dbGet('orders','first')).channel,await getMeta('syncPaused'),
         version===await getMeta('dataVersion')];
@@ -246,6 +246,71 @@ test('Мои заявки · локальные сценарии', async t => {
         (await dbAll('orders')).every(o=>!o.channel),await backfillDirect(),await backfillDirect()];
     });
     assert.deepEqual(r,[true,null,30,true,2,0]);
+  });
+  await t.test('Расходы на Директ · исходные месяцы, окупаемость, отсутствие дублей и неизменная прибыль',async()=>{
+    const r=await p.evaluate(async()=>{
+      const nov=+new Date(2026,10,1,12),oct=+new Date(2026,9,1,12),dec=+new Date(2025,11,1,12);
+      const orders=[nov,nov,oct].map((date,i)=>({id:'job'+i,num:i+1,status:'closed',channel:'direct',
+        createdAt:date,closedAt:date+86400000,income:i===0?8000:6000,costs:[{amount:1000}]}));
+      const expenses=[
+        [nov,'Реклама',600],[nov,'Реклама',400],[nov,'Яндекс Директ',3000],[nov,'Колибри',500],
+        [oct,'Реклама',1250],[oct,'Прочее',100],[dec,'Реклама',450.25],[dec,'Реклама на сайте',30]
+      ].map(([date,category,amount],i)=>({id:'e'+i,date,category,amount,comment:'Расход '+i,
+        monthly:i!==5,createdAt:Date.now(),updatedAt:Date.now()}));
+      await dbReplaceAll({orders,expenses},{directBackfilled:true,directExpensesBackfilled:null,
+        dataVersion:40,syncedVersion:40,repeatsMarked:Date.now()});
+      const before=await buildDump();
+      const counts=await Promise.all([backfillDirectExpenses(),backfillDirectExpenses()]);
+      const after=await buildDump();
+      const profit=data=>['2025-12','2026-10','2026-11'].map(key=>monthStats(orders,data,key).profit);
+      const row=period=>sourceStats(orders,after.expenses,period).find(x=>x.key==='direct');
+      const n=row('2026-11');
+      return {counts,before,after,oldProfit:profit(before.expenses),profit:profit(after.expenses),
+        costs:['2025','2026-10','2026-11','2026'].map(key=>row(key).acquisition),
+        roi:sourceCard(n).includes('200%'),fee:n.fees,paid:n.paid,version:await getMeta('dataVersion'),
+        pending:(await _pending()).dataPending,previous:(await dbGet('safety','directExpenses158')).previous};
+    });
+    assert.deepEqual(r.counts.sort(),[0,4]);
+    assert.deepEqual(r.after.orders,r.before.orders);
+    assert.deepEqual(r.after.expenses,r.before.expenses.map(e=>e.category==='Реклама'?{...e,category:'Яндекс Директ'}:e));
+    assert.deepEqual(r.previous.map(e=>e.id),['e0','e1','e4','e6']);
+    assert.deepEqual(r.profit,r.oldProfit);assert.equal(r.profit[2],7500);
+    assert.deepEqual(r.costs,[450.25,1250,4000,5250]);
+    assert.deepEqual([r.roi,r.fee,r.paid,r.version,r.pending,r.after.directExpensesBackfilled],[true,4000,2,41,true,true]);
+  });
+  await t.test('Реклама после переноса · сохраняется при перезапуске и восстановлении копии',async()=>{
+    const result=await p.evaluate(async()=>{
+      const old={app:'master-zayavki',orders:[],expenses:[{id:'ads',category:'Реклама',amount:400,date:Date.now()}]};
+      await restoreDump(old,true);
+      const first=await dbGet('expenses','ads');
+      await dbPut('expenses',{...first,id:'other',category:'Реклама'});
+      await migrateLegacyData();
+      const copy=await readBackupFile(await fullArchive(null,()=>{}));
+      await restoreDump(copy.dump,false,copy.enc);
+      const safety=await dbGet('safety','last');
+      const category=async()=> (await dbGet('expenses','other')).category;
+      const manual=await category();
+      await restoreDump(safety,false,null,undefined,true);
+      return [first.category,manual,await category(),safety.directExpensesBackfilled,await getMeta('syncPaused')];
+    });
+    assert.deepEqual(result,['Яндекс Директ','Реклама','Реклама',true,'file']);
+  });
+  await t.test('Сбой переноса расходов · полная отмена и повторная попытка',async()=>{
+    const result=await p.evaluate(async()=>{
+      const expenses=['a','b'].map(id=>({id,category:'Реклама',amount:500,date:Date.now()}));
+      await dbReplaceAll({expenses},{directExpensesBackfilled:null,dataVersion:50});
+      const put=IDBObjectStore.prototype.put;
+      IDBObjectStore.prototype.put=function(...args){
+        const request=put.apply(this,args);
+        if(this.name==='meta' && args[1]==='directExpensesBackfilled') request.onsuccess=()=>this.transaction.abort();
+        return request;
+      };
+      let failed=false;
+      try {await backfillDirectExpenses();} catch {failed=true;} finally {IDBObjectStore.prototype.put=put;}
+      return [failed,await getMeta('directExpensesBackfilled'),await getMeta('dataVersion'),
+        (await dbAll('expenses')).every(e=>e.category==='Реклама'),await backfillDirectExpenses(),await backfillDirectExpenses()];
+    });
+    assert.deepEqual(result,[true,null,50,true,2,0]);
   });
   assert.deepEqual(errors,[]);
 });

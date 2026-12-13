@@ -58,7 +58,7 @@ const EXP_MONTHLY = ['Реклама', DIRECT_EXPENSE, 'Колибри']; // в�
 const EXP_CATS = [...EXP_MONTHLY, 'Прочее'];
 const STATUS = { open: 'В работе', sd: 'На СД', closed: 'Закрыта', refused: 'Отказ', cancelled: 'Отмена' };
 const SD_WHAT = ['Плата', 'Модуль', 'Блок питания', 'Техника целиком'];
-const APP_VERSION = '1.57'; // вместе с version.json и CACHE в sw.js
+const APP_VERSION = '1.58'; // вместе с version.json и CACHE в sw.js
 
 const state = { filter: 'all', search: '', month: monthKey(Date.now()), sourceYear: null };
 let photoUrls = [];
@@ -2884,18 +2884,32 @@ async function markOldRepeats() {
   return n;
 }
 
-async function migrateOldOrders() {
+function backfillDirectExpenses() {
+  return dbBackfillOnce({
+    table:'expenses', field:'category', value:DIRECT_EXPENSE, matches:e=>e.category === 'Реклама',
+    flag:'directExpensesBackfilled', historyKey:'directExpenses158',
+  });
+}
+
+async function migrateLegacyData() {
+  const notices = [];
   try {
     const repeats = await markOldRepeats();
     const direct = await backfillDirect();
-    if (direct) {
-      const msg = '«Яндекс Директ» указан для ' + direct + ' ' + plural(direct,'заявки','заявок','заявок');
-      toast(repeats ? msg + '. Отмечено повторных — ' + repeats : msg, 6500);
-    } else if (repeats) toast('Отмечено повторных заявок — ' + repeats, 5000);
+    if (direct) notices.push('«Яндекс Директ» указан для ' + direct + ' ' + plural(direct,'заявки','заявок','заявок'));
+    if (repeats) notices.push('Отмечено повторных заявок — ' + repeats);
   } catch (e) {
-    console.warn('migrateOldOrders', e);
-    toast('Не удалось обновить старые заявки. Приложение повторит попытку при следующем запуске.', 7500);
+    console.warn('orders', e);
+    notices.push('Не удалось обновить старые заявки. Повторим при следующем запуске');
   }
+  try {
+    const moved = await backfillDirectExpenses();
+    if (moved) notices.push('В «Яндекс Директ» перенесено расходов — ' + moved);
+  } catch (e) {
+    console.warn('expenses', e);
+    notices.push('Не удалось перенести расходы. Повторим при следующем запуске');
+  }
+  if (notices.length) toast(notices.join('. '), notices.length > 1 ? 9500 : 6500);
 }
 
 async function start() {
@@ -2903,7 +2917,7 @@ async function start() {
   setInterval(tickClock, 10 * 1000);
   $('#backBtn').onclick = () => (history.length > 1 ? history.back() : go('#/today'));
   try { if (!await getMeta('phonesTidied')) { await tidyPhones(); await setMeta('phonesTidied',true); } } catch (e) { console.warn('phones', e); }
-  await migrateOldOrders();
+  await migrateLegacyData();
   setTimeout(prefetchOcr, 20 * 1000); // распознавание шильдика — скачать заранее, чтобы работало без сети
   // Пока печатают (клавиатура открыта), нижние панели убираем, чтобы не закрывали поле
   const typingEl = (el) => el && el.matches && el.matches('textarea, select, input:not([type=checkbox]):not([type=radio]):not([type=file]):not([type=button])');

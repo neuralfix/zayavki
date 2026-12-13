@@ -111,36 +111,43 @@ const dbDel = (n, k) => dbMutate(n, 'delete', k);
 const dbClear = (n) => dbMutate(n, 'clear');
 const dbCount = async (n) => _req((await _store(n)).count());
 
-// 1.57. Сначала должны быть распознаны повторы из старых копий.
-// Маркер и заявки пишутся вместе, в том числе при запуске в двух окнах.
-async function backfillDirect() {
-  return dbWrite(await openDB(), ['orders','meta','safety'], (tx,done,fail) => {
+// Изменение одного поля в старых данных. Маркер, предыдущие значения и записи
+// сохраняются вместе, в том числе при одновременном запуске в двух окнах.
+async function dbBackfillOnce({table,field,value,matches,flag,historyKey,requires}) {
+  return dbWrite(await openDB(), [table,'meta','safety'], (tx,done,fail) => {
     const meta = tx.objectStore('meta');
-    const repeats = meta.get('repeatsMarked');
-    const applied = meta.get('directBackfilled');
+    const ready = requires && meta.get(requires);
+    const applied = meta.get(flag);
     applied.onsuccess = () => {
-      if (applied.result || !repeats.result) return done(0);
-      const orders = tx.objectStore('orders');
-      const all = orders.getAll();
+      if (applied.result || (ready && !ready.result)) return done(0);
+      const store = tx.objectStore(table);
+      const all = store.getAll();
       all.onsuccess = () => {
         try {
           const previous = [];
-          for (const o of all.result) {
-            if (o.leadSource || o.isRepeat || o.isWarranty || o.repeatOf || o.warrantyOf) continue;
-            if (o.channel != null && o.channel !== '' && o.channel !== 'unknown') continue;
-            previous.push({ id:o.id, channel:o.channel });
-            // Сохраняем даты, суммы, индексы и все остальные поля как есть.
-            orders.put({ ...o, channel:'direct' });
+          for (const row of all.result) {
+            if (!matches(row)) continue;
+            previous.push({ id:row.id, [field]:row[field] });
+            store.put({ ...row, [field]:value });
           }
           if (previous.length) {
-            tx.objectStore('safety').put({ at:Date.now(), previous }, 'direct157');
+            tx.objectStore('safety').put({ at:Date.now(), previous }, historyKey);
             noteWrite(tx);
           }
-          meta.put(true, 'directBackfilled');
+          meta.put(true, flag);
           done(previous.length);
         } catch (e) { fail(e); }
       };
     };
+  });
+}
+
+function backfillDirect() {
+  return dbBackfillOnce({
+    table:'orders', field:'channel', value:'direct', requires:'repeatsMarked',
+    flag:'directBackfilled', historyKey:'direct157',
+    matches:o=>!o.leadSource && !o.isRepeat && !o.isWarranty && !o.repeatOf && !o.warrantyOf &&
+      (o.channel == null || o.channel === '' || o.channel === 'unknown'),
   });
 }
 
@@ -202,7 +209,8 @@ async function dbReplaceAll(data, meta, protect = false, expectedVersion) {
     const snapshot = { at:Date.now(), app:'master-zayavki', format:1 };
     const reads = [...tables.map(n => [n,tx.objectStore(n).getAll()]),
       ['nextNum',m.get('nextNum')], ['version',m.get('dataVersion')], ['pendingDeletes',m.get('pendingDeletes')],
-      ['directBackfilled',m.get('directBackfilled')]];
+      ['directBackfilled',m.get('directBackfilled')],
+      ['directExpensesBackfilled',m.get('directExpensesBackfilled')]];
     let count = reads.length;
     for (const [k, req] of reads) req.onsuccess = () => {
       snapshot[k] = req.result;
