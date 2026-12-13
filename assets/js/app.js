@@ -58,7 +58,7 @@ const EXP_MONTHLY = ['Реклама', DIRECT_EXPENSE, 'Колибри']; // в�
 const EXP_CATS = [...EXP_MONTHLY, 'Прочее'];
 const STATUS = { open: 'В работе', sd: 'На СД', closed: 'Закрыта', refused: 'Отказ', cancelled: 'Отмена' };
 const SD_WHAT = ['Плата', 'Модуль', 'Блок питания', 'Техника целиком'];
-const APP_VERSION = '1.56'; // вместе с version.json и CACHE в sw.js
+const APP_VERSION = '1.57'; // вместе с version.json и CACHE в sw.js
 
 const state = { filter: 'all', search: '', month: monthKey(Date.now()), sourceYear: null };
 let photoUrls = [];
@@ -2045,7 +2045,7 @@ function renderSourceReport(orders, expenses, month) {
       <b>${year}</b><button type="button" id="sourceNext" aria-label="Следующий год">›</button></div>`
       : `<p class="source-period muted small">${monthName(month)}</p>`}
     ${rows.length ? rows.map(sourceCard).join('') +
-      '<p class="note small">Сверху показаны деньги по датам закрытия и расходов. В деталях — судьба заявок, поступивших за период. Старые заявки без партнёра и метки источника учтены отдельно.</p>'
+      '<p class="note small">Сверху показаны деньги по датам закрытия и расходов. В деталях — судьба заявок, поступивших за период. Старые свои заявки без источника отнесены к Директу. Повторные и гарантийные обращения учтены отдельно.</p>'
       : '<p class="note">За выбранный период данных пока нет.</p>'}`;
 
   const select = (value) => { state.sourceYear = value; drawSources(month); };
@@ -2884,12 +2884,26 @@ async function markOldRepeats() {
   return n;
 }
 
+async function migrateOldOrders() {
+  try {
+    const repeats = await markOldRepeats();
+    const direct = await backfillDirect();
+    if (direct) {
+      const msg = '«Яндекс Директ» указан для ' + direct + ' ' + plural(direct,'заявки','заявок','заявок');
+      toast(repeats ? msg + '. Отмечено повторных — ' + repeats : msg, 6500);
+    } else if (repeats) toast('Отмечено повторных заявок — ' + repeats, 5000);
+  } catch (e) {
+    console.warn('migrateOldOrders', e);
+    toast('Не удалось обновить старые заявки. Приложение повторит попытку при следующем запуске.', 7500);
+  }
+}
+
 async function start() {
   tickClock();
   setInterval(tickClock, 10 * 1000);
   $('#backBtn').onclick = () => (history.length > 1 ? history.back() : go('#/today'));
   try { if (!await getMeta('phonesTidied')) { await tidyPhones(); await setMeta('phonesTidied',true); } } catch (e) { console.warn('phones', e); }
-  try { const n = await markOldRepeats(); if (n) setTimeout(() => toast('Старые заявки: отмечено повторных — ' + n, 5000), 1500); } catch (e) { console.warn('repeats', e); }
+  await migrateOldOrders();
   setTimeout(prefetchOcr, 20 * 1000); // распознавание шильдика — скачать заранее, чтобы работало без сети
   // Пока печатают (клавиатура открыта), нижние панели убираем, чтобы не закрывали поле
   const typingEl = (el) => el && el.matches && el.matches('textarea, select, input:not([type=checkbox]):not([type=radio]):not([type=file]):not([type=button])');

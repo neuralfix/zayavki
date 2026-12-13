@@ -110,6 +110,40 @@ const dbPut = (n, v, k) => dbMutate(n, 'put', v, k);
 const dbDel = (n, k) => dbMutate(n, 'delete', k);
 const dbClear = (n) => dbMutate(n, 'clear');
 const dbCount = async (n) => _req((await _store(n)).count());
+
+// 1.57. Сначала должны быть распознаны повторы из старых копий.
+// Маркер и заявки пишутся вместе, в том числе при запуске в двух окнах.
+async function backfillDirect() {
+  return dbWrite(await openDB(), ['orders','meta','safety'], (tx,done,fail) => {
+    const meta = tx.objectStore('meta');
+    const repeats = meta.get('repeatsMarked');
+    const applied = meta.get('directBackfilled');
+    applied.onsuccess = () => {
+      if (applied.result || !repeats.result) return done(0);
+      const orders = tx.objectStore('orders');
+      const all = orders.getAll();
+      all.onsuccess = () => {
+        try {
+          const previous = [];
+          for (const o of all.result) {
+            if (o.leadSource || o.isRepeat || o.isWarranty || o.repeatOf || o.warrantyOf) continue;
+            if (o.channel != null && o.channel !== '' && o.channel !== 'unknown') continue;
+            previous.push({ id:o.id, channel:o.channel });
+            // Сохраняем даты, суммы, индексы и все остальные поля как есть.
+            orders.put({ ...o, channel:'direct' });
+          }
+          if (previous.length) {
+            tx.objectStore('safety').put({ at:Date.now(), previous }, 'direct157');
+            noteWrite(tx);
+          }
+          meta.put(true, 'directBackfilled');
+          done(previous.length);
+        } catch (e) { fail(e); }
+      };
+    };
+  });
+}
+
 async function dbActiveOrders() {
   const ix = (await _store('orders')).index('status');
   return (await Promise.all(['open','sd'].map(s => _req(ix.getAll(s))))).flat();
@@ -167,7 +201,8 @@ async function dbReplaceAll(data, meta, protect = false, expectedVersion) {
     if (!protect) return write();
     const snapshot = { at:Date.now(), app:'master-zayavki', format:1 };
     const reads = [...tables.map(n => [n,tx.objectStore(n).getAll()]),
-      ['nextNum',m.get('nextNum')], ['version',m.get('dataVersion')], ['pendingDeletes',m.get('pendingDeletes')]];
+      ['nextNum',m.get('nextNum')], ['version',m.get('dataVersion')], ['pendingDeletes',m.get('pendingDeletes')],
+      ['directBackfilled',m.get('directBackfilled')]];
     let count = reads.length;
     for (const [k, req] of reads) req.onsuccess = () => {
       snapshot[k] = req.result;

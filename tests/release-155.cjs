@@ -179,5 +179,73 @@ test('Мои заявки · локальные сценарии', async t => {
     const partner=await save();assert.equal(partner.leadSource.name,'Мастер');
     assert.equal(partner.channel,null);assert.equal(await directCount(),0);
   });
+  await t.test('Старые свои заявки · однократное заполнение без изменения чужих источников и сумм',async()=>{
+    const r=await p.evaluate(async()=>{
+      const now=Date.now();
+      const orders=[
+        {status:'closed',closedAt:now,income:3500,costs:[{amount:550}],warrantyDays:30},
+        {status:'sd',channel:'unknown'},{status:'cancelled',channel:null},{status:'refused',channel:''},
+        {isRepeat:true},{isWarranty:true,channel:'unknown'},{repeatOf:'o1'},{warrantyOf:'o1'},
+        {channel:'other'},{channel:'referral'},{channel:'direct'},{channel:'custom'},
+        {leadSource:{name:'Мастер',mode:'percent',rate:25},channel:'unknown'},
+        {leadSource:{name:'Диспетчер',mode:'manual',amount:500},channel:null}
+      ].map((v,i)=>({id:'o'+(i+1),num:i+1,status:'open',createdAt:now-86400000,updatedAt:now-1000,...v}));
+      const expenses=[{id:'ads',category:DIRECT_EXPENSE,amount:900,date:now}];
+      await dbReplaceAll({orders,expenses},{directBackfilled:null,repeatsMarked:now,dataVersion:20,syncedVersion:20});
+      const before=await dbAll('orders');
+      const counts=await Promise.all([backfillDirect(),backfillDirect()]);
+      const after=await dbAll('orders');
+      const previous=(await dbGet('safety','direct157')).previous;
+      const total=rows=>monthStats(rows,expenses,'2026-12').profit;
+      const group=sourceStats(after,expenses,'2026-12').find(x=>x.key==='direct');
+      return {counts,before,after,previous,version:await getMeta('dataVersion'),pending:(await _pending()).dataPending,
+        sameProfit:total(before)===total(after),direct:[group.fresh,group.paid,group.income]};
+    });
+    assert.deepEqual(r.counts.sort(),[0,4]);
+    assert.deepEqual(r.after,r.before.map(o=>o.num<=4?{...o,channel:'direct'}:o));
+    assert.deepEqual(r.previous.map(x=>x.id),['o1','o2','o3','o4']);
+    assert.deepEqual([r.version,r.pending,r.sameProfit,r.direct],[21,true,true,[5,1,3500]]);
+  });
+  await t.test('Старая копия · сначала повторы, затем Директ. Ручной выбор переживает восстановление',async()=>{
+    const r=await p.evaluate(async()=>{
+      const now=Date.now(),phone=fmtPhone('89000000000');
+      const old={app:'master-zayavki',orders:[
+        {id:'first',num:1,status:'closed',phone,createdAt:now-86400000,closedAt:now-5000},
+        {id:'again',num:2,status:'open',phone,createdAt:now},
+        {id:'war',num:3,status:'open',phone,isWarranty:true,createdAt:now}
+      ]};
+      await restoreDump(old,true);
+      const original=await dbGet('orders','first'),repeat=await dbGet('orders','again'),war=await dbGet('orders','war');
+      await dbUpdateOrder('first',o=>({...o,channel:'unknown'}));
+      await migrateOldOrders();
+      const dump=await buildDump();
+      const backup=await readBackupFile(await fullArchive(null,()=>{}));
+      await restoreDump(backup.dump,false,backup.enc);
+      const safety=await dbGet('safety','last');
+      const version=await getMeta('dataVersion');
+      await migrateOldOrders();
+      return [original.channel,repeat.isRepeat,repeat.channel,war.channel,dump.directBackfilled,
+        safety.directBackfilled,(await dbGet('orders','first')).channel,await getMeta('syncPaused'),
+        version===await getMeta('dataVersion')];
+    });
+    assert.deepEqual(r,['direct',true,undefined,undefined,true,true,'unknown','file',true]);
+  });
+  await t.test('Сбой при заполнении источников полностью отменяет запись и допускает повторную попытку',async()=>{
+    const r=await p.evaluate(async()=>{
+      const orders=[1,2].map(num=>({id:'a'+num,num,createdAt:Date.now(),status:'open'}));
+      await dbReplaceAll({orders},{repeatsMarked:Date.now(),directBackfilled:null,dataVersion:30});
+      const put=IDBObjectStore.prototype.put;
+      IDBObjectStore.prototype.put=function(...args){
+        const request=put.apply(this,args);
+        if(this.name==='meta' && args[1]==='directBackfilled') request.onsuccess=()=>this.transaction.abort();
+        return request;
+      };
+      let failed=false;
+      try {await backfillDirect();} catch {failed=true;} finally {IDBObjectStore.prototype.put=put;}
+      return [failed,await getMeta('directBackfilled'),await getMeta('dataVersion'),
+        (await dbAll('orders')).every(o=>!o.channel),await backfillDirect(),await backfillDirect()];
+    });
+    assert.deepEqual(r,[true,null,30,true,2,0]);
+  });
   assert.deepEqual(errors,[]);
 });

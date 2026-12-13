@@ -219,13 +219,14 @@ async function readBackupFile(file, askPassword) {
 async function buildDump() {
   const d = await openDB();
   const tx = d.transaction(['orders','expenses','photos','meta']);
-  const [orders,expenses,pictures,next] = await Promise.all([
+  const [orders,expenses,pictures,next,directBackfilled] = await Promise.all([
     ...['orders','expenses','photos'].map(n=>_req(tx.objectStore(n).getAll())),
     _req(tx.objectStore('meta').get('nextNum')),
+    _req(tx.objectStore('meta').get('directBackfilled')),
   ]);
   const photos = _ownedPhotos(orders,pictures).map(({blob,thumb,_queue,...p}) => p);
   return { app:'master-zayavki', format:1, exportedAt:new Date().toISOString(), nextNum:next || 1,
-    orders: orders.map(({_phone,_end,...o}) => o), expenses, photos };
+    directBackfilled:directBackfilled === true, orders: orders.map(({_phone,_end,...o}) => o), expenses, photos };
 }
 
 // Полный архив. Каждый кадр шифруется отдельно и привязан к манифесту.
@@ -626,6 +627,7 @@ async function restoreDump(d, fromDisk, enc, expectedVersion, rollback = false) 
     // repeatsMarked сбрасываем: в старой копии (до 1.28) повторные заявки ещё не отмечены
     const meta = {
       nextNum: Math.max(d.nextNum || 1, maxNum + 1), dataVersion: v, repeatsMarked: null,
+      directBackfilled: d.directBackfilled === true,
       pendingDeletes: (rollback ? d.pendingDeletes || [] : []).filter(x=>!live.has(_pendingDeletePath(x))),
       syncPaused: fromDisk ? null : 'file', requireChoice: !fromDisk,
       phonesTidied: null, syncError: null, draftEpoch: uid(),
@@ -636,6 +638,6 @@ async function restoreDump(d, fromDisk, enc, expectedVersion, rollback = false) 
     // 3. Заменяем данные и очередь фото одной операцией, пока отправка ждёт.
     await dbReplaceAll({ orders: d.orders, expenses, photos: allPhotos }, meta, true, expectedVersion ?? version);
   });
-  // 4. Разметить повторные заявки, если копия старая (в приложении; в фоновой части этой функции нет)
-  if (typeof markOldRepeats === 'function') { try { await markOldRepeats(); } catch (e) { console.warn('repeats', e); } }
+  // 4. В старой копии сначала распознать повторы, затем заполнить пустые источники.
+  if (typeof migrateOldOrders === 'function') await migrateOldOrders();
 }
