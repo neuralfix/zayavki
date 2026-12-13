@@ -88,6 +88,7 @@ function parseWhen(line, now = new Date()) {
   return {
     ts: date.getTime(),
     timeKnown: hh !== null,
+    dayKnown: spans.length > (hh === null ? 0 : 1),
     text: spans.map(({ start, end }) => line.slice(start, end)).join(' '),
     rest: remaining.join('').replace(/([,;]\s*){2,}/g, ', ').replace(/\s+/g, ' ').replace(/^[\s,.;:–—-]+|[\s,.;:–—-]+$/g, ''),
   };
@@ -135,6 +136,8 @@ function parseOrderText(text) {
       return parts;
     });
   let headDone = false;
+  let day = null;
+  const timeNotes = [];
   for (let line of lines) {
     // подписи «Адрес: …», «Телефон: …»
     let [label = '', labelPattern] = parseLabelOf(line) || [];
@@ -148,10 +151,12 @@ function parseOrderText(text) {
       if (label === 'phone') label = '';
     }
     if (label === 'when' || label === 'address' || !label) {
-      const w = parseWhen(line);
+      const w = parseWhen(label === 'when' && /^\s*в\s+\d{1,2}\.\d{2}$/i.test(line) ? line.replace('.',':') : line);
       if (w && (!w.timeKnown || !r.visitAt)) {
         if (w.timeKnown) r.visitAt = w.ts;
-        else r.whenNote = 'Когда: ' + (label === 'when' ? line : w.text);
+        if (w.dayKnown && !day) day = new Date(w.ts);
+        const timing = label === 'when' ? line : w.text;
+        if (/(?:после|около|утром|дн[её]м|вечером|обеда|половине|\bдо\b|до\s*\d|\d\s*[-–—]\s*\d)/i.test(timing)) timeNotes.push(timing);
         if (label === 'when' || !w.rest) continue;
         line = w.rest;
       }
@@ -189,6 +194,13 @@ function parseOrderText(text) {
     if (!r.device) r.device = parseDeviceOf(line);
     problem.push(line);
   }
+  if (day) {
+    if (r.visitAt) {
+      const t = new Date(r.visitAt);
+      day.setHours(t.getHours(),t.getMinutes(),0,0); r.visitAt = +day;
+    } else r.visitDate = toDateInput(day);
+  }
+  if (timeNotes.length) r.whenNote = 'Когда: ' + timeNotes.join(', ');
   // «хк не морозит» — слово техники в проблеме не повторяем
   r.problem = problem.map((p) => p.replace(/^(хк|сма|см|тв|мк)[\s,.:-]+/i, '')).filter(Boolean).join('. ');
   return r;

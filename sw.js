@@ -2,14 +2,14 @@
 // и отправляет данные на Диск, когда появляется интернет (даже если приложение закрыто).
 'use strict';
 // При выпуске новой версии меняется номер здесь, в version.json и APP_VERSION в assets/js/app.js.
-const CACHE = 'zayavki-v55';
+const CACHE = 'zayavki-v56';
 const OCR_CACHE = 'zayavki-ocr-v1'; // распознавание шильдика: большие файлы, не перекачиваются при обновлении
 const SHARED_SCRIPTS = ['assets/js/db.js', 'assets/js/crypto.js', 'assets/js/sync.js'];
 importScripts(...SHARED_SCRIPTS);
 
 const SHELL = [
   './', 'index.html', 'assets/css/style.css', ...SHARED_SCRIPTS,
-  'assets/js/addr.js', 'assets/js/ocr.js', 'assets/js/parse.js', 'assets/js/app.js',
+  'assets/js/addr.js', 'assets/js/ocr.js', 'assets/js/parse.js', 'assets/js/workflow.js', 'assets/js/app.js',
   'streets.json', 'entrances.json', 'manifest.webmanifest',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/maskable-512.png',
 ];
@@ -23,7 +23,7 @@ self.addEventListener('install', (e) => {
 
 self.addEventListener('activate', (e) => {
   e.waitUntil(caches.keys()
-    .then((keys) => Promise.all(keys.filter((k) => k !== CACHE && k !== OCR_CACHE && k !== 'zayavki-streets').map((k) => caches.delete(k))))
+    .then((keys) => Promise.all(keys.filter((k) => /^zayavki-v\d+$/.test(k) && k !== CACHE).map((k) => caches.delete(k))))
     .then(() => self.clients.claim()));
 });
 

@@ -481,3 +481,27 @@ body.typing .close-bar { position: static; box-shadow: none; }
 /* Разделы списка заявок: название, под ним число — пять разделов помещаются и на узком экране */
 .seg.ofilter button { padding: 6px 2px; font-size: 13px; white-space: nowrap; line-height: 1.2; }
 .seg.ofilter button i { display: block; font-style: normal; font-size: 12px; opacity: .75; }
+
+.quick-actions { display: flex; gap: 8px; }
+.quick-actions .btn { flex: 1; min-height: 44px; margin: 0; padding: 9px; font-size: 14px; }
+.order-tools { padding: 12px; }
+.client-history { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); }
+.client-history .item, .trash-entry { border: 0; border-top: 1px solid var(--line); border-radius: 0; padding: 12px 0; overflow-wrap: anywhere; }
+.client-history .item .row { flex-wrap: wrap; }
+.client-history .item .row > span { white-space: nowrap; }
+.source-details summary { font-size: 14px; color: var(--accent); min-height: 40px; }
+.comparison, .draft-strip { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px; }
+.draft-strip { font-size: 14px; margin: 0 2px 8px; color: var(--accent); }
+.comparison { margin: 4px 0 12px; }
+.source-result .stat { margin-bottom: 8px; }
+.move-hint { max-height: 20vh; overflow-y: auto; }
+.move-hint p { margin: 4px 0; }
+.pw .chips { margin-bottom: 12px; }
+.pw { overflow-wrap: anywhere; max-height: 88vh; }
+.pw .btn { overflow-wrap: anywhere; }
+.pw .field input, .pw textarea { min-width: 0; max-width: 100%; }
+.source-result-head b { overflow-wrap: anywhere; }
+.source-result-head b:last-child { white-space: nowrap; }
+.order-tools + .main-act { margin-top: 8px; }
+.history-photos { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; }
+.history-photos img { width: 40px; height: 40px; border-radius: 6px; object-fit: cover; }

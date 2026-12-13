@@ -181,12 +181,13 @@ function attachAddressSuggest(input) {
 }
 
 // Клиент уже был? Ищем по последним 10 цифрам телефона.
+async function clientHistory(phone, exceptId) {
+  const d = phoneKey(phone);
+  if (d.length < 10) return [];
+  return (await dbByIndex('orders','phone',d)).filter(o=>o.id!==exceptId).sort((a,b)=>b.createdAt-a.createdAt);
+}
 async function findClientByPhone(phone, exceptId) {
-  const d = String(phone || '').replace(/\D/g, '').slice(-10);
-  if (d.length < 10) return null;
-  const orders = (await dbAll('orders'))
-    .filter((o) => o.id !== exceptId && String(o.phone || '').replace(/\D/g, '').slice(-10) === d)
-    .sort((a, b) => b.createdAt - a.createdAt);
+  const orders = await clientHistory(phone, exceptId);
   if (!orders.length) return null;
   const now = Date.now();
   return {

@@ -11,7 +11,7 @@ const money = (n) => {
   const amount = Number(n) || 0;
   return (Number.isInteger(amount) ? rubles : rublesWithKopecks).format(amount) + ' ₽';
 };
-const parseMoney = (s) => { const v = parseFloat(String(s ?? '').replace(/[\s ₽]/g, '').replace(',', '.')); return isFinite(v) ? v : 0; };
+const parseMoney = s => moneyValue(s) ?? 0;
 const digits = (s) => String(s ?? '').replace(/\D/g, '');
 
 // «89659324576», «8-965-932-45-76», «+7 965 9324576», «9659324576» → «+7 (965) 932-45-76».
@@ -26,7 +26,7 @@ function fmtPhone(s) {
 }
 // Номер не начинается с пробела: иначе в «кв 12, 89005551234» бралось « 8900555123» без последней цифры.
 // \b вместо «не после цифры» (?<!\d): тот синтаксис старые iPhone (iOS до 16.4) не понимают, и приложение бы не открылось.
-const PHONE_RE = /(?:\+7[\s(-]*|\b8[\s(-]*|\(|\b)\d{3}[\s)-]*\d{3}[\s-]*\d{2}[\s-]*\d{2}/;
+const PHONE_RE = /(?:\+7[\s(-]*|\b[78][\s(-]*|\(|\b)\d{3}[\s)-]*\d{3}[\s-]*\d{2}[\s-]*\d{2}(?!\d)/;
 const telHref = (phone) => 'tel:' + String(phone).replace(/[^\d+]/g, '');
 
 // Строка для имени контакта в телефонной книге: «ХК Ленина 12-34 Иван 11.11.26»
@@ -52,15 +52,17 @@ async function copyText(t) {
 
 const DEVICES = ['Холодильник', 'Стиральная машина', 'Телевизор', 'Другое'];
 const DIRECT_EXPENSE = 'Яндекс Директ';
-const OWN_LEAD = 'Своя · Яндекс Директ';
+const OWN_LEAD='Своя · без уточнения';
+const OWN_CHANNELS={direct:'Яндекс Директ', referral:'Рекомендация', other:'Другой источник', unknown:OWN_LEAD};
 const EXP_MONTHLY = ['Реклама', DIRECT_EXPENSE, 'Колибри']; // выбирается месяц, а не дата
 const EXP_CATS = [...EXP_MONTHLY, 'Прочее'];
 const STATUS = { open: 'В работе', sd: 'На СД', closed: 'Закрыта', refused: 'Отказ', cancelled: 'Отмена' };
 const SD_WHAT = ['Плата', 'Модуль', 'Блок питания', 'Техника целиком'];
-const APP_VERSION = '1.54'; // вместе с version.json и CACHE в sw.js
+const APP_VERSION = '1.55'; // вместе с version.json и CACHE в sw.js
 
 const state = { filter: 'all', search: '', month: monthKey(Date.now()), sourceYear: null };
 let photoUrls = [];
+let historyUrls = [];
 
 // ---------- Даты ----------
 function monthKey(ts) { const d = new Date(ts); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0'); }
@@ -132,12 +134,21 @@ function setTab(name) {
 }
 function go(hash, replace) { if (replace) location.replace(hash); else location.hash = hash; }
 
-async function changed() {
-  await markDirty();
-  requestSync();
+function changed() {
+  // Данные и версия уже записаны одной транзакцией.
+  requestSync().catch(e=>toast('Ошибка отправки: '+e.message));
 }
 
-async function requestSync() {
+let syncRunning, syncAgain = false;
+function requestSync() {
+  if (syncRunning) { syncAgain=true; return syncRunning; }
+  syncRunning = runSync().finally(()=>{
+    syncRunning=null;
+    if (syncAgain) { syncAgain=false; requestSync(); }
+  });
+  return syncRunning;
+}
+async function runSync() {
   try {
     const reg = await navigator.serviceWorker?.getRegistration();
     if (reg && reg.sync) await reg.sync.register('disk-sync');
@@ -148,7 +159,12 @@ async function requestSync() {
 
 // ---------- Значок синхронизации ----------
 // Шапка: компактный значок Диска. То, что требует действия, — отдельной строкой под шапкой.
-async function updateSyncBadge() {
+let badgeWork;
+function updateSyncBadge() {
+  if (!badgeWork) badgeWork=drawSyncBadge().finally(()=>{badgeWork=null;});
+  return badgeWork;
+}
+async function drawSyncBadge() {
   const b = $('#syncBadge'); const bar = $('#diskBar');
   const s = await syncStatus();
   const pending = s.pendingPhotos + (s.dataPending ? 1 : 0) + s.pendingDeletes;
@@ -175,9 +191,10 @@ async function updateSyncBadge() {
 // ---------- Маршруты ----------
 async function route() {
   stopOrderPaging();
+  historyUrls.forEach(u=>URL.revokeObjectURL(u)); historyUrls=[];
   photoUrls.forEach((u) => URL.revokeObjectURL(u)); photoUrls = [];
   const h = location.hash || '#/today';
-  const [, name, id] = h.split('/');
+  const [, name, id, mode] = h.split('/');
   setTab(name);
   window.scrollTo(0, 0);
   updateSyncBadge();
@@ -185,7 +202,7 @@ async function route() {
     switch (name) {
       case 'today': return await renderToday();
       case 'orders': return await renderOrders();
-      case 'new': return await renderOrderForm(null, id); // #/new/<id> — заявка по гарантии к заявке id
+      case 'new': return await renderOrderForm(null, id, mode); // #/new/<id> — заявка по гарантии к заявке id
       case 'edit': return await renderOrderForm(id);
       case 'order': return await renderOrder(id);
       case 'close': return await renderClose(id);
@@ -195,6 +212,7 @@ async function route() {
       default: return go('#/today', true);
     }
   } catch (e) {
+    if ((location.hash || '#/today')!==h) return;
     console.error(e);
     view.innerHTML = '<div class="empty">Что-то пошло не так: ' + esc(e.message) + '</div>';
   }
@@ -278,14 +296,24 @@ function stopOrderPaging() {
 
 async function renderOrders() {
   const hash = location.hash;
-  const all = await dbAll('orders');
-  if (location.hash !== hash) return;
+  const showClosed=['all','closed'].includes(state.filter);
+  const [active,total,recent] = await Promise.all([dbActiveOrders(),dbCount('orders'),showClosed ? dbRecentClosed() : []]);
+  let all=active.concat(recent), complete=!showClosed || all.length===total, loading;
+  const loadRest=async()=>{
+    if (complete) return;
+    loading ||= dbAll('orders');
+    all=await loading;
+    complete=true;
+  };
+  if (state.search) await loadRest();
+  if (location.hash!==hash) return;
   setTitle('Заявки');
-  const cnt = { open: 0, sd: 0, closed: 0, war: 0 };
-  all.forEach((o) => { if (o.status === 'open') cnt.open++; else if (o.status === 'sd') cnt.sd++; else cnt.closed++; if (inWarrantyTab(o)) cnt.war++; });
+  const cnt={ open:0, sd:0, closed:total-active.length, war:0 };
+  active.forEach(o=>{ if(o.status==='open') cnt.open++; else cnt.sd++; if(inWarrantyTab(o)) cnt.war++; });
+
   view.innerHTML = `
     <div class="seg ofilter">
-      ${[['all', 'Все', all.length], ['open', 'В работе', cnt.open], ['sd', 'На СД', cnt.sd], ['closed', 'Закрытые', cnt.closed], ['war', 'Гарантия', cnt.war]]
+      ${[['all', 'Все', total], ['open', 'В работе', cnt.open], ['sd', 'На СД', cnt.sd], ['closed', 'Закрытые', cnt.closed], ['war', 'Гарантия', cnt.war]]
         .map(([f, t, n]) => `<button data-f="${f}" class="${state.filter === f ? 'on' : ''}">${t}<i>${n}</i></button>`).join('')}
     </div>
     <input class="search" type="search" placeholder="Поиск: имя, телефон, адрес, №" value="${esc(state.search)}">
@@ -293,11 +321,23 @@ async function renderOrders() {
     <div class="fab-space" id="ordersEnd" aria-hidden="true"></div>
     <a class="fab" href="#/new" aria-label="Новая заявка">+</a>`;
   $$('.seg button', view).forEach((b) => b.onclick = () => { state.filter = b.dataset.f; renderOrders(); });
-  $('.search', view).oninput = (e) => { state.search = e.target.value; drawList(all); };
-  drawList(all);
+  const search=$('.search',view);
+  const reload=async()=>{
+    await loadRest();
+    if (search.isConnected) drawList(all);
+  };
+  let timer;
+  search.oninput=()=>{
+    state.search=search.value;
+    clearTimeout(timer);
+    if (!complete || total>1500) timer=setTimeout(reload,110);
+    else drawList(all);
+  };
+  drawList(all,complete ? null : reload);
+
 }
 
-function drawList(all) {
+function drawList(all, more = null) {
   stopOrderPaging();
   const q = state.search.trim().toLowerCase();
   const addressQueries = orderSearchQueries(q);
@@ -364,10 +404,10 @@ function drawList(all) {
       return el;
     },
   });
-  renderOrderPages(el, groups);
+  renderOrderPages(el, groups, more);
 }
 
-function renderOrderPages(el, groups) {
+function renderOrderPages(el, groups, more) {
   el.textContent = '';
   let group = 0;
   let offset = 0;
@@ -388,12 +428,12 @@ function renderOrderPages(el, groups) {
     }
   };
   addPage();
-  if (group === groups.length) return;
+  if (group === groups.length && !more) return;
   const end = $('#ordersEnd', view);
   const observer = new IntersectionObserver((entries) => {
     if (orderListObserver !== observer || !entries.some((entry) => entry.isIntersecting)) return;
     addPage();
-    if (group === groups.length) stopOrderPaging();
+    if (group===groups.length) { stopOrderPaging(); if (more) more(); }
     else {
       // При быстрой прокрутке низ списка может остаться видимым после добавления порции.
       observer.unobserve(end);
@@ -474,12 +514,14 @@ function groupOpenOrders(all, now) {
 async function renderToday() {
   const hash = location.hash;
   setTitle('Актуальные');
-  const all = await dbAll('orders');
+  const all=await dbActiveOrders();
   if (location.hash !== hash) return;
   const now = new Date();
   const { today, undated, late, upcoming } = groupOpenOrders(all, now);
   const sd = all.filter((o) => o.status === 'sd').length;
   const sdOld = all.filter(sdLate).length;
+  const reminders=all.filter(o=>o.status==='sd' && o.sd?.followUp && o.sd.followUp<=toDateInput(now))
+    .sort((a,b)=>a.sd.followUp.localeCompare(b.sd.followUp));
   const timeText = ({ time }) => time ? hhmm(time) : 'Без времени';
   const cards = (visits, label) => `<div class="list">${visits.map((visit) =>
     todayItem(visit.order, visit.day ? label(visit) : '')).join('')}</div>`;
@@ -496,13 +538,14 @@ async function renderToday() {
     <a class="fab" href="#/new" aria-label="Новая заявка">+</a>
     ${hasOpenOrders ? (sec('На сегодня', today) || '<h3 class="sec-h">На сегодня</h3><p class="today-empty muted">Выездов на сегодня нет.</p>')
       : '<div class="empty">Открытых заявок нет.</div>'}
+    ${reminders.length ? '<h3 class="sec-h">Связаться по СД</h3>' + reminders.map(sdReminderCard).join('') : ''}
     ${sec('Без даты', undated)}
     ${sec('Просрочено', late, ({ day, time }) =>
       dayShort(new Date(day + 'T12:00')) + ', ' + (time ? hhmm(time) : 'без времени'), 'neg')}
     ${futureDays ? `<h3 class="sec-h">Запланировано</h3>${futureDays}` : ''}
     ${sd ? `<a class="item sd-link${sdOld ? ' late' : ''}" href="#/orders" id="toSd">🔧 На СД: ${sd}${sdOld ? ` <span class="neg">· ⚠ ${sdOld} ${sdOld === 1 ? 'ждёт' : 'ждут'} больше недели</span>` : ''}</a>` : ''}
     <div class="fab-space"></div>`;
-  const toSd = $('#toSd'); if (toSd) toSd.onclick = () => { state.filter = 'sd'; };
+  const toSd = $('#toSd'); if (toSd) toSd.onclick = () => { state.filter = 'sd'; state.search = ''; };
 }
 
 // Заявки в тот же день. О близком времени предупреждаем, только если оба времени указаны.
@@ -511,7 +554,7 @@ async function visitConflicts(value, exceptId) {
   const hours = Number(await getMeta('visitHours')) || 1.5;
   const [day] = value.split('T');
   const time = visitTimestamp(visitFields(value));
-  return (await dbAll('orders'))
+  return (await dbActiveOrders())
     .filter((x) => x.id !== exceptId && isActive(x.status) && visitDate(x) === day)
     .sort(compareVisits)
     .map((o) => {
@@ -522,8 +565,8 @@ async function visitConflicts(value, exceptId) {
 }
 
 const ORDER_DRAFT_KEY = 'newOrderDraft';
-function readOrderDraft() {
-  try { return JSON.parse(localStorage.getItem(ORDER_DRAFT_KEY)) || {}; } catch (e) { return {}; }
+function readOrderDraft(key=ORDER_DRAFT_KEY, fallback={}) {
+  try { return JSON.parse(localStorage.getItem(key)) || fallback; } catch { return fallback; }
 }
 
 function visitPicker(order) {
@@ -633,8 +676,8 @@ function leadWithAmount(source, amount, date = Date.now()) {
   return { ...source, amount, paidAt: amount ? source.paidAt || date : null };
 }
 
-function leadLabel(source) {
-  if (!source?.name) return OWN_LEAD;
+function leadLabel(source,channel) {
+  if (!source?.name) return OWN_CHANNELS[channel] || OWN_LEAD;
   const terms = source.mode === 'percent' ? source.rate + '%' : source.amount ? money(source.amount) : '';
   return [source.name, terms].filter(Boolean).join(' · ');
 }
@@ -649,8 +692,9 @@ async function pickLeadSource(current) {
   }
   const partners = [...recent.values()];
   const res = await formDialog('Источник заявки', `
+    <input type="hidden" name="channel" value="unknown">
     <div class="chips lead-choices">
-      <button type="button" class="chip" id="ownLead">${OWN_LEAD}</button>
+      ${Object.entries(OWN_CHANNELS).map(([k,v])=>`<button type="button" class="chip" data-channel="${k}">${v}</button>`).join('')}
       ${partners.map((p, i) => `<button type="button" class="chip" data-partner="${i}">${esc(p.name)}</button>`).join('')}
     </div>
     <button type="button" class="link" id="newPartner">+ Добавить партнёра</button>
@@ -688,7 +732,11 @@ async function pickLeadSource(current) {
     submit.disabled = true;
     if (current?.name) show(current);
     leadMode.onchange = setMode;
-    $('#ownLead', dialog).onclick = () => { editor.hidden = editor.disabled = true; form.requestSubmit(); };
+    $$('[data-channel]',dialog).forEach(b=>b.onclick=()=>{
+      form.elements.channel.value=b.dataset.channel;
+      editor.hidden=editor.disabled=true;
+      form.requestSubmit();
+    });
     $('#newPartner', dialog).onclick = () => { show(null); leadName.focus(); };
     $$('[data-partner]', dialog).forEach((button) => button.onclick = () => {
       const entry = partners[Number(button.dataset.partner)];
@@ -700,23 +748,32 @@ async function pickLeadSource(current) {
     });
   });
   if (!res) return undefined;
-  if (!res.leadName) return null;
+  if (!res.leadName) return {channel:res.channel};
   const name = res.leadName.replace(/\s+/g, ' ');
   if (res.leadMode === 'percent') return { name, mode: 'percent', rate: Number(res.leadRate) };
   const same = current?.mode === 'manual' && leadNameKey(current.name) === leadNameKey(name);
   return leadWithAmount({ name, mode: 'manual', paidAt: same ? current.paidAt : null }, Number(res.leadAmount) || 0);
 }
 
-async function renderOrderForm(id, warrantyFromId) {
+async function renderOrderForm(id, warrantyFromId, mode) {
+  const hash=location.hash, repeat=mode==='repeat';
   const o = id ? await dbGet('orders', id) : null;
+  if (hash!==location.hash) return;
   if (id && !o) return go('#/orders', true);
   const src = !o && warrantyFromId ? await dbGet('orders', warrantyFromId) : null;
-  setTitle(o ? 'Заявка №' + o.num : src ? 'По гарантии' : 'Новая заявка', true);
-  const keepsDraft = !o && !warrantyFromId;
-  const v = o || (src ? { phone: src.phone, name: src.name, address: src.address, apt: src.apt, entrance: src.entrance, floor: src.floor,
-    device: src.device, model: src.model, isWarranty: true, warrantyOf: src.id } : keepsDraft ? readOrderDraft() : {});
+  if (hash!==location.hash) return;
+  if (warrantyFromId && !src) return go('#/orders',true);
+  setTitle(o ? 'Заявка №' + o.num : src ? (repeat ? 'Повторный ремонт' : 'По гарантии') : 'Новая заявка', true);
+  const keepsDraft=!o;
+  const epoch=warrantyFromId ? await getMeta('draftEpoch') : '';
+  if (location.hash!==hash) return;
+  const draftKey=warrantyFromId ? ORDER_DRAFT_KEY+'-'+(mode||'war')+'-'+warrantyFromId+(epoch||'') : ORDER_DRAFT_KEY;
+
+  const v = o || readOrderDraft(draftKey,null) || (src ? { phone: src.phone, name: src.name, address: src.address, apt: src.apt, entrance: src.entrance, floor: src.floor,
+    device: src.device, model: src.model, isWarranty: !repeat, isRepeat: repeat, warrantyOf:repeat ? null : src.id } : {});
   let leadSource = v.leadSource || null;
   let leadChanged = false;
+  let channel = v.channel || 'unknown';
   let warrantyOf = v.warrantyOf || null;
   const addressFields = `
       <div class="addr-row">
@@ -756,7 +813,7 @@ async function renderOrderForm(id, warrantyFromId) {
       <div class="field"><label>Тип заявки <span class="muted" id="kindNote"></span></label>
         <div class="chips" id="kind">${KINDS.map(([k, t]) => `<button type="button" class="chip ${kindOf(v) === k ? 'on' : ''}" data-v="${k}">${t}</button>`).join('')}</div></div>
       <button type="button" class="lead-line" id="orderLead" aria-haspopup="dialog">
-        <span>Источник заявки</span><b>${esc(leadLabel(leadSource))}</b><span aria-hidden="true">›</span>
+        <span>Источник заявки</span><b>${esc(leadLabel(leadSource,channel))}</b><span aria-hidden="true">›</span>
       </button>
       <button class="btn" type="submit">${o ? 'Сохранить' : 'Создать заявку'}</button>
       ${keepsDraft ? '<button type="button" class="link small" id="discardDraft" hidden>Очистить черновик</button>' : ''}
@@ -769,9 +826,10 @@ async function renderOrderForm(id, warrantyFromId) {
     try {
       const selected = await pickLeadSource(leadSource);
       if (!form.isConnected || saving || selected === undefined) return;
-      leadSource = selected;
+      channel=selected.channel || 'unknown';
+      leadSource=selected.channel ? null : selected;
       leadChanged = true;
-      $('b', leadButton).textContent = leadLabel(leadSource);
+      $('b', leadButton).textContent = leadLabel(leadSource,channel);
       saveDraft();
     } finally { leadButton.disabled = false; }
   };
@@ -895,23 +953,23 @@ async function renderOrderForm(id, warrantyFromId) {
   const discard = $('#discardDraft');
   const writeDraft = (draft) => {
     try {
-      if (draft) localStorage.setItem(ORDER_DRAFT_KEY, JSON.stringify(draft));
-      else localStorage.removeItem(ORDER_DRAFT_KEY);
+      if (draft) localStorage.setItem(draftKey, JSON.stringify(draft));
+      else localStorage.removeItem(draftKey);
     } catch (e) { /* форма работает и при заблокированном хранилище */ }
   };
   function saveDraft() {
     if (!keepsDraft || !form.isConnected) return;
     const data = formValues();
-    const hasDraft = Object.values(data).some(Boolean) || !!device || kind !== 'new' || !!leadSource;
+    const hasDraft = Object.values(data).some(Boolean) || !!device || kind !== 'new' || !!leadSource || channel!=='unknown';
     discard.hidden = !hasDraft;
     writeDraft(hasDraft ? { ...data, ...visitFields(data.visitAt),
-      device, kindAuto, kindTouched, isRepeat: kind === 'repeat', isWarranty: kind === 'warranty', warrantyOf, hintedFor, leadSource } : null);
+      device, kindAuto, kindTouched, isRepeat: kind === 'repeat', isWarranty: kind === 'warranty', warrantyOf, hintedFor, leadSource, channel } : null);
   }
   if (discard) {
     discard.onclick = () => {
       if (saving || !confirm('Очистить черновик новой заявки?')) return;
       writeDraft(null);
-      renderOrderForm();
+      if (src) history.back(); else renderOrderForm();
     };
     form.addEventListener('input', saveDraft);
     form.addEventListener('change', saveDraft);
@@ -1009,8 +1067,9 @@ async function renderOrderForm(id, warrantyFromId) {
         if (!res?.t || !form.isConnected) return;
         parsed = parseOrderText(res.t);
       }
+      if (parsed.visitDate && !parsed.visitAt) parsed.visitAt=parsed.visitDate;
       const entries = Object.keys(pasteLabels).filter((k) => parsed[k]).map((k) =>
-        [k, k === 'visitAt' ? toDTInput(parsed[k]) : k === 'phone' ? fmtPhone(parsed[k]) : parsed[k]]);
+        [k, k === 'visitAt' ? (parsed.visitDate || toDTInput(parsed[k])) : k === 'phone' ? fmtPhone(parsed[k]) : parsed[k]]);
       if (!entries.length && !parsed.whenNote) { toast('Не получилось разобрать — заполните вручную', 4000); return; }
       const current = { ...formValues(), device, phone: fmtPhone(phoneIn.value) };
       const changedHouse = parsed.address && current.address && !sameHouse(parsed.address, current.address);
@@ -1064,6 +1123,11 @@ async function renderOrderForm(id, warrantyFromId) {
     try { await saveForm(data); } catch (err) { toast('Не сохранилось: ' + err.message, 5000); lockSave(false); }
   };
   async function saveForm(data) {
+    if (!kindTouched && !src) {
+      const known=await findClientByPhone(data.phone);
+      if (known?.visited) kind='repeat';
+      else if (kindAuto==='phone') kind='new';
+    }
     const now = Date.now();
     const fields = o ? Object.fromEntries(Object.entries(data).filter(([k, val]) => val !== initialFields[k])) : data;
     if ('visitAt' in fields) Object.assign(fields, visitFields(fields.visitAt));
@@ -1072,8 +1136,9 @@ async function renderOrderForm(id, warrantyFromId) {
     const apply = (rec) => {
       if ('model' in fields && rec.model !== fields.model) delete rec.modelAuto;
       if ('device' in fields && rec.device !== fields.device) delete rec.deviceAuto;
-      Object.assign(rec, fields, { updatedAt: now, kindSet: true });
-      if (!o || leadChanged) rec.leadSource = leadSource;
+      Object.assign(rec,fields,{updatedAt:now,kindSet:true});
+      if (repeat && src) rec.repeatOf=src.id;
+      if (!o || leadChanged) { rec.leadSource=leadSource; rec.channel=leadSource ? null : channel; }
       if (!o || kind !== initialKind || warrantyOf !== initialWarrantyOf) {
         if (kind === 'warranty') rec.isWarranty = true; else delete rec.isWarranty;
         if (kind === 'warranty' && warrantyOf) rec.warrantyOf = warrantyOf; else delete rec.warrantyOf;
@@ -1081,11 +1146,11 @@ async function renderOrderForm(id, warrantyFromId) {
       }
       return rec;
     };
-    const serializedDraft = keepsDraft ? JSON.stringify(readOrderDraft()) : null;
+    const serializedDraft = keepsDraft ? JSON.stringify(readOrderDraft(draftKey)) : null;
     const rec = o ? await dbUpdateOrder(o.id, apply)
       : await dbCreateOrder(apply({ id: uid(), createdAt: now, status: 'open', costs: [], income: 0 }));
     if (!rec) throw new Error('Заявка больше не существует');
-    if (keepsDraft && JSON.stringify(readOrderDraft()) === serializedDraft) writeDraft(null);
+    if (keepsDraft && JSON.stringify(readOrderDraft(draftKey)) === serializedDraft) writeDraft(null);
     toast(o ? 'Сохранено' : 'Заявка №' + rec.num + ' создана');
     changed();
     if (form.isConnected) go('#/order/' + rec.id, true);
@@ -1105,7 +1170,7 @@ function formDialog(title, html, onOpen, submitLabel = 'Готово') {
     const done = (val) => { d.close(); d.remove(); resolve(val); };
     $('[data-a=no]', d).onclick = () => done(null);
     d.addEventListener('cancel', (e) => { e.preventDefault(); done(null); });
-    f.onsubmit = (e) => { e.preventDefault(); done(Object.fromEntries([...new FormData(f).entries()].map(([k, x]) => [k, String(x).trim()]))); };
+    f.onsubmit = (e) => { e.preventDefault(); if (!validAmounts($$('input[data-money]',f))) return; done(Object.fromEntries([...new FormData(f).entries()].map(([k, x]) => [k, String(x).trim()]))); };
     d.showModal();
     onOpen && onOpen(d);
   });
@@ -1116,19 +1181,25 @@ async function sdDialog(o) {
   return formDialog('Забрал на СД', `
     <div class="chips" style="margin-bottom:8px">${SD_WHAT.map((w) => `<button type="button" class="chip" data-w="${w}">${w}</button>`).join('')}</div>
     <div class="field"><label>Что забрал</label><input class="input" name="what" value="${esc(cur.what || '')}" placeholder="Например: модуль"></div>
-    <div class="field"><label>Аванс, ₽ <span class="muted">— если взяли</span></label><input class="input" name="advance" inputmode="decimal" value="${cur.advance ? esc(cur.advance) : ''}" placeholder="0"></div>`,
+    <div class="field"><label>Аванс, ₽ <span class="muted">— если взяли</span></label><input class="input" name="advance" data-money inputmode="decimal" value="${cur.advance ? esc(cur.advance) : ''}" placeholder="0"></div>
+    <div class="field"><label>Ожидаемая деталь</label><input class="input" name="part" placeholder="Например, шлейф" value="${esc(cur.part)}"></div>
+    <div class="field"><label>Когда связаться с клиентом</label><input type="date" class="input" name="followUp" value="${esc(cur.followUp)}"></div>`,
   (d) => $$('[data-w]', d).forEach((b) => b.onclick = () => { $('[name=what]', d).value = b.dataset.w; $('[name=advance]', d).focus(); }));
 }
 
 async function renderOrder(id) {
+  const hash=location.hash;
   const o = await dbGet('orders', id);
+  if (location.hash!==hash) return;
   if (!o) return go('#/orders', true);
   setTitle('Заявка №' + o.num, true);
   const tel = digits(o.phone);
   const net = orderNet(o);
   const fee = leadCost(o);
   const parent = o.warrantyOf ? await dbGet('orders', o.warrantyOf) : null;
-  let report = '';
+  const historyList=await clientHistory(o.phone,o.id);
+  if (location.hash!==hash) return;
+  let report='';
   const sdLineHtml = o.sd ? `<p class="small muted" style="margin:8px 0 0">🔧 был на СД с ${esc(dayShort(o.sd.at))}${o.sd.what ? ' · ' + esc(o.sd.what) : ''}${o.sd.advance ? ' · аванс ' + money(o.sd.advance) : ''}</p>` : '';
   const warEnd = o.warrantyDays ? o.closedAt + o.warrantyDays * 864e5 : 0;
   const warActive = warEnd >= Date.now();
@@ -1193,19 +1264,22 @@ async function renderOrder(id) {
         ${o.phone ? `<dt>Телефон</dt><dd>${esc(o.phone)}${!o.address ? copyBtn : ''}</dd>` : ''}
         ${o.address ? `<dt>Адрес</dt><dd><span class="copy-tap" data-a="copyc">${esc(fullAddress(o))}</span>${copyBtn}</dd>` : ''}
         ${o.problem ? `<dt>Проблема</dt><dd>${esc(o.problem)}</dd>` : ''}
-        ${o.leadSource?.name ? `<dt>Источник</dt><dd>${esc(leadLabel(o.leadSource))}</dd>` : ''}
+        ${o.leadSource?.name || (o.channel && o.channel!=='unknown') ? `<dt>Источник</dt><dd>${esc(leadLabel(o.leadSource,o.channel))}</dd>` : ''}
         ${visitDate(o) && isActive(o.status) ? `<dt>Дата выезда</dt><dd>${esc(visitLabel(o))}</dd>` : ''}
         ${parent ? `<dt>Гарантия к</dt><dd><a href="#/order/${parent.id}">№${parent.num}</a> от ${esc(fmtDate(parent.closedAt || parent.createdAt, false))}</dd>` : ''}
         ${o.notes ? `<dt>Заметки</dt><dd>${esc(o.notes)}</dd>` : ''}
       </dl>
       <p class="ord-meta">${esc(meta)}</p>
     </div>
+    ${orderTools(o,historyList)}
     ${main}
     ${sdCard}
+    ${o.status==='sd' ? sdDetails(o) : ''}
     ${report}
     <div class="card"><h2>Фото</h2><div id="photos"></div></div>
     <details class="card fold more-act"><summary><h2>Ещё</h2></summary>
       ${more}
+      <a class="btn sec" href="#/new/${o.id}/repeat">Повторный ремонт</a>
       <button class="btn danger" data-a="bad">${o.problemClient ? 'Снять отметку «проблемный клиент»' : '⚠ Отметить: проблемный клиент'}</button>
       <button class="btn danger" data-a="del">Удалить заявку</button>
     </details>
@@ -1213,8 +1287,23 @@ async function renderOrder(id) {
   // «Изменить» — в шапке справа, как в контактах и мессенджерах
   const te = $('#topSave'); te.textContent = '✎ Изменить'; te.hidden = false; te.disabled = false; $('.top-r').hidden = true;
   te.onclick = () => go('#/edit/' + o.id);
-  await photoWidget(o, $('#photos'));
-  const save = async (patch) => { Object.assign(o, patch, { updatedAt: Date.now() }); await dbPut('orders', o); changed(); renderOrder(id); };
+  const box=$('#photos');
+  await photoWidget(o,box);
+  if (!box.isConnected || location.hash!==hash) return;
+  const save = async (patch) => {
+    try {
+      const saved=await dbUpdateOrder(id,rec=>{
+        if (rec.status!==o.status) throw new Error('Статус изменился. Откройте заявку заново');
+        return {...rec,...patch,updatedAt:Date.now()};
+      });
+      if (!saved) throw new Error('Заявка уже удалена');
+      changed();
+      if (location.hash===hash) await route();
+      return true;
+    } catch (err) { toast(err.message,5000); return false; }
+  };
+  bindOrderTools(o,save);
+
   const e2 = $('[data-a=edit2]'); if (e2) e2.onclick = () => go('#/edit/' + o.id);
   $$('[data-a=copyc]').forEach((cc) => cc.onclick = async () => {
     const t = contactLabel(o);
@@ -1223,7 +1312,7 @@ async function renderOrder(id) {
   });
   const sdB = $('[data-a=sd]'); if (sdB) sdB.onclick = async () => {
     const r = await sdDialog(o); if (!r) return;
-    await save({ status: 'sd', sd: { at: o.sd?.at || Date.now(), what: r.what, advance: parseMoney(r.advance) } });
+    if (!await save({ status: 'sd', sd: { at: o.sd?.at || Date.now(), what: r.what, advance: parseMoney(r.advance), part:r.part, followUp:r.followUp } })) return;
     toast('Отмечено: на СД');
   };
   const rf = $('[data-a=refuse]'); if (rf) rf.onclick = async () => {
@@ -1244,12 +1333,12 @@ async function renderOrder(id) {
     if (r) await save({ problemClient: r.note || 'да' });
   };
   $('[data-a=del]').onclick = async () => {
-    if (!confirm('Удалить заявку №' + o.num + ' вместе с фото? На Диске фото уйдут в корзину.')) return;
-    for (const p of await dbByIndex('photos', 'orderId', o.id)) {
-      await dbRemovePhoto(p.id);
-    }
-    await dbDel('orders', o.id);
-    toast('Заявка удалена'); changed(); go('#/orders', true);
+    if (!confirm('Переместить заявку №'+o.num+' с фотографиями в корзину на 14 дней?')) return;
+    try {
+      await trashOrder(o.id);
+      toast('Заявка в корзине · вернуть можно в настройках'); changed(); go('#/orders', true);
+    } catch(err) { toast(err.message,5000); }
+
   };
 }
 
@@ -1287,8 +1376,8 @@ async function rotateImage(blob, deg) {
 
 function photoTile(p) {
   if (!p.blob) return `<button type="button" class="ph remote" data-remote="${esc(p.id)}">на Диске<br>открыть</button>`;
-  const u = URL.createObjectURL(p.blob); photoUrls.push(u);
-  return `<button type="button" class="ph" data-id="${esc(p.id)}"><img src="${u}" alt="">
+  const u = URL.createObjectURL(p.thumb || p.blob); photoUrls.push(u);
+  return `<button type="button" class="ph" data-id="${esc(p.id)}"><img loading="lazy" decoding="async" src="${u}" alt="">
     ${p.kind === 'contract' ? '<span class="tag">договор</span>' : ''}${p.uploaded ? '' : '<span class="up">↑</span>'}</button>`;
 }
 
@@ -1312,6 +1401,7 @@ function showSavedPhoto(o, photo) {
 async function photoWidget(o, box) {
   const photos = (await dbByIndex('photos', 'orderId', o.id)).sort((a, b) => a.createdAt - b.createdAt);
   if (!box.isConnected) return;
+  photoUrls.forEach(u=>URL.revokeObjectURL(u)); photoUrls=[];
   box.dataset.orderId = o.id;
   box.innerHTML = `
     <div class="photos" ${photos.length ? '' : 'hidden'}>${photos.map(photoTile).join('')}</div>
@@ -1335,7 +1425,7 @@ async function photoWidget(o, box) {
         const blob = await compressImage(f, 2000, 0.8, true).catch(() => null);
         if (!blob) continue;
         const id = uid();
-        const photo = { id, orderId: o.id, kind: 'extra', blob, blobRevision: id, createdAt: Date.now(), uploaded: 0 };
+        const photo = { id, orderId: o.id, kind: 'extra', blob, thumb:await makeThumb(blob), blobRevision: id, createdAt: Date.now(), uploaded: 0 };
         await dbSavePhoto(photo);
         saved++;
         showSavedPhoto(o, photo);
@@ -1351,6 +1441,7 @@ async function photoWidget(o, box) {
     try { await fetchPhoto(b.dataset.remote, askCopyPassword); await photoWidget(o, box); } catch (e) { toast(e.message); b.disabled = false; b.innerHTML = 'на Диске<br>открыть'; }
   });
   restorePhotoViewer(box);
+  fillThumbs(photos,box).catch(()=>{});
 }
 
 // Просмотр фото занимает отдельный шаг истории. «Вперёд» восстанавливает тот же снимок.
@@ -1360,7 +1451,7 @@ let closingPhotoViewer = Promise.resolve();
 
 function restorePhotoViewer(box = $('#photos')) {
   const entry = history.state?.viewer;
-  if (entry?.orderId && box?.dataset.orderId === entry.orderId && location.hash === '#/order/' + entry.orderId) {
+  if (entry?.orderId && box?.dataset.orderId === entry.orderId && location.hash === (entry.page || '#/order/' + entry.orderId)) {
     openViewer(entry.photoId, { id: entry.orderId }, box, true).catch((e) => toast('Не удалось открыть фото: ' + e.message, 4000));
   }
 }
@@ -1369,13 +1460,14 @@ window.addEventListener('popstate', () => {
   restorePhotoViewer();
 });
 window.addEventListener('hashchange', () => {
-  if (activePhotoViewer && location.hash !== '#/order/' + activePhotoViewer.orderId) activePhotoViewer.finish();
+  if (activePhotoViewer && location.hash !== activePhotoViewer.page) activePhotoViewer.finish();
   restorePhotoViewer();
 });
 
 async function openViewer(photoId, o, box, fromHistory = false) {
   if (activePhotoViewer || openingPhotoViewer) return;
-  const orderHash = '#/order/' + o.id;
+  const orderHash=location.hash;
+  if (!['#/order/'+o.id,'#/close/'+o.id].includes(orderHash)) return;
   openingPhotoViewer = true;
   let list;
   try {
@@ -1395,7 +1487,7 @@ async function openViewer(photoId, o, box, fromHistory = false) {
   const url = (blob) => { const u = URL.createObjectURL(blob); urls.push(u); return u; };
   const v = $('#viewer');
   v.innerHTML = '<div class="stage"><div class="track">' +
-    list.map((p) => '<div class="slide"><img alt="" draggable="false" src="' + url(p.blob) + '"></div>').join('') +
+    list.map(() => '<div class="slide"><img alt="" draggable="false"></div>').join('') +
     '</div><span class="cnt"></span>' +
     '<button class="nav prev" data-a="prev" aria-label="Предыдущее фото">‹</button>' +
     '<button class="nav next" data-a="next" aria-label="Следующее фото">›</button></div>' +
@@ -1409,11 +1501,20 @@ async function openViewer(photoId, o, box, fromHistory = false) {
   const ocrBtn = btn('ocr');
   const delBtn = btn('del');
   const count = () => {
+    list.forEach((p,k)=>{
+      const img=track.children[k].firstChild;
+      if (Math.abs(k-i)<=1) {
+        if (!img.hasAttribute('src')) img.src=url(p.blob);
+      } else if (img.hasAttribute('src')) {
+        URL.revokeObjectURL(img.src); img.removeAttribute('src');
+      }
+    });
     $('.cnt', v).textContent = list.length > 1 ? (i + 1) + ' / ' + list.length : '';
+
     btn('prev').hidden = i === 0;
     btn('next').hidden = i >= list.length - 1;
   };
-  const viewerState = () => ({ ...history.state, viewer: { orderId: o.id, photoId: list[i].id } });
+  const viewerState = () => ({ ...history.state, viewer: { page:orderHash, orderId: o.id, photoId: list[i].id } });
   const rememberPhoto = () => {
     if (history.state?.viewer?.orderId === o.id) history.replaceState(viewerState(), '');
   };
@@ -1439,10 +1540,14 @@ async function openViewer(photoId, o, box, fromHistory = false) {
     const pending = rotation;
     if (!pending?.blob) { rotation = null; return; }
     const { photo, blob } = pending;
-    const saved = await dbUpdatePhoto(photo.id, (fresh) => ({ ...fresh, blob, blobRevision: uid(), uploaded: 0 }));
+    const thumb=await makeThumb(blob);
+    const saved=await dbUpdatePhoto(photo.id,fresh=>{
+      if (fresh.blobRevision!==photo.blobRevision) throw new Error('Снимок уже изменился');
+      return {...fresh,blob,thumb,blobRevision:uid(),uploaded:0};
+    });
     rotation = null;
     if (!saved) return;
-    photo.blob = blob;
+    photo.blob=blob; photo.blobRevision=saved.blobRevision;
     changed();
     await refreshPhotos();
   };
@@ -1505,7 +1610,7 @@ async function openViewer(photoId, o, box, fromHistory = false) {
     v.hidden = true; v.innerHTML = ''; urls.forEach((u) => URL.revokeObjectURL(u));
     closingPhotoViewer = enqueue(saveRotation, 'Не получилось сохранить поворот');
   };
-  activePhotoViewer = { orderId: o.id, finish };
+  activePhotoViewer = { page:orderHash, orderId: o.id, finish };
   const close = () => {
     if (closing || closed) return;
     closing = true;
@@ -1569,13 +1674,11 @@ async function openViewer(photoId, o, box, fromHistory = false) {
       if (!saved.length) return;
       toast(saved.join(', ').replace(/^./, (c) => c.toUpperCase()) + ' — записано'); changed();
       if (current()) close();
-      if (location.hash === orderHash) route();
+      if (location.hash === orderHash && orderHash.startsWith('#/order/')) route();
     } catch (e) { if (current()) toast(e.message || 'Не получилось прочитать', 4000); }
     finally { if (reading === job) cancelReading(); }
   };
-  requestAnimationFrame(() => {
-    if (!closing && !closed) preparePhotoOcr().catch(() => {});
-  });
+
 }
 
 function plateDialog(r, cur, curDevice, onOpen) {
@@ -1617,19 +1720,25 @@ async function renderClose(id) {
   if (!o) return go('#/orders', true);
   const wasClosed = o.status === 'closed';
   setTitle('Отчёт · №' + o.num, true);
-  const costs = (o.costs && o.costs.length) ? o.costs : [{ name: '', amount: '' }];
+  const draftKey='reportDraft-'+id+((await getMeta('draftEpoch'))||'');
+  if (location.hash!==hash) return;
+  const basis=reportBasis(o);
+  const oldDraft=readOrderDraft(draftKey,null);
+  const draft=oldDraft?.basis===basis ? oldDraft : null;
+  const costs=draft?.costs || (o.costs?.length ? o.costs : [{name:'',amount:''}]);
   const history = pastCostNames(orders, id);
   const source = o.leadSource;
   // Гарантия: число + дней/месяцев; по умолчанию 12 дней, у уже закрытой — как было
-  let warN = o.warrantyMonths || o.warrantyDays || (wasClosed ? '' : 12);
-  let warU = o.warrantyMonths ? 'm' : 'd';
+  let warN=draft?.warN ?? (o.warrantyMonths || o.warrantyDays || (wasClosed?'':12));
+  let warU=draft?.warU || (o.warrantyMonths ? 'm' : 'd');
   view.innerHTML = `
     <form id="f" autocomplete="off">
+      <div class="draft-strip" id="reportDraft" hidden><span>Черновик сохранён</span><button type="button" class="link" id="clearReport">Сбросить</button></div>
       <div class="card">
         <div class="field"><label>Оплата клиента, ₽ — вся сумма</label>
-          <input class="input big" name="income" inputmode="decimal" placeholder="0" value="${o.income ? esc(o.income) : ''}">
+          <input class="input big" name="income" inputmode="decimal" placeholder="0" value="${esc(draft?.income ?? (o.income || ''))}">
           ${o.sd?.advance ? `<p class="small warn-text" style="margin:6px 0 0">Аванс был ${money(o.sd.advance)} — впишите общую сумму вместе с ним.</p>` : ''}
-          <label class="check" style="margin-top:8px"><input type="checkbox" id="diag" ${o.diagOnly ? 'checked' : ''}> Была только диагностика</label></div>
+          <label class="check" style="margin-top:8px"><input type="checkbox" id="diag" ${(draft?.diag ?? o.diagOnly) ? 'checked' : ''}> Была только диагностика</label></div>
         <span class="label">Расходы — что купили по заявке</span>
         <div id="costs"></div>
         <button type="button" class="link" id="addCost">+ Добавить расход</button>
@@ -1638,7 +1747,7 @@ async function renderClose(id) {
         ${source?.mode === 'manual' ? `<div class="field lead-charge">
           <label for="partnerPayment">Заявка от ${esc(source.name)} · оплачено, ₽</label>
           <input class="input" type="number" id="partnerPayment" inputmode="decimal" min="0" step="0.01"
-            placeholder="0" value="${esc(source.amount || '')}">
+            placeholder="0" value="${esc(draft?.partner ?? (source.amount || ''))}">
         </div>` : ''}
         <div class="total" id="total"></div>
       </div>
@@ -1647,8 +1756,8 @@ async function renderClose(id) {
           <div class="war-row"><input class="input" id="warN" inputmode="numeric" placeholder="нет" value="${esc(warN)}">
             <div class="seg" id="warU"><button type="button" data-u="d" class="${warU === 'd' ? 'on' : ''}">дней</button><button type="button" data-u="m" class="${warU === 'm' ? 'on' : ''}">месяцев</button></div>
             <button type="button" class="chip" id="warNone">без гарантии</button></div></div>
-        <div class="field"><label>Что сделано <span class="muted">— если пусто, подставятся запчасти</span></label><textarea class="input" name="workDone" placeholder="Например: замена компрессора, заправка">${esc(o.workDone)}</textarea></div>
-        <div class="field"><label>Дата</label><input class="input" type="date" name="date" value="${toDateInput(o.closedAt || Date.now())}"></div>
+        <div class="field"><label>Что сделано <span class="muted">— если пусто, подставятся запчасти</span></label><textarea class="input" name="workDone" placeholder="Например: замена компрессора, заправка">${esc(draft?.work ?? o.workDone)}</textarea></div>
+        <div class="field"><label>Дата</label><input class="input" type="date" required name="date" value="${esc(draft?.date || toDateInput(o.closedAt || Date.now()))}"></div>
       </div>
       <div class="card"><h2>Фото</h2><div id="photos"></div></div>
       <div class="close-bar"><div class="cb-sum" id="netBar"></div>
@@ -1661,7 +1770,7 @@ async function renderClose(id) {
     row.innerHTML = `<input class="input" placeholder="Что купил" aria-label="Что купил" value="${esc(c.name)}">
       <input class="input" inputmode="decimal" placeholder="₽" aria-label="Сумма расхода, ₽" value="${c.amount !== '' && c.amount != null ? esc(c.amount) : ''}">
       <button type="button" class="x" aria-label="Убрать">×</button>`;
-    $('.x', row).onclick = () => { row.remove(); if (!box.children.length) addRow(); recalc(); };
+    $('.x', row).onclick = () => { row.remove(); if (!box.children.length) addRow(); recalc(); saveDraft(); };
     box.appendChild(row);
     if (focus) $('input', row).focus();
     return row;
@@ -1687,7 +1796,7 @@ async function renderClose(id) {
       <span class="muted small">${money(inc)}${cs + fee ? ' − ' + money(cs + fee) : ''}</span>`;
   };
   costs.forEach((c) => addRow(c));
-  $('#addCost').onclick = () => addRow({ name: '', amount: '' }, true);
+  $('#addCost').onclick = () => { addRow({ name: '', amount: '' }, true); saveDraft(); };
   const historyBox = $('#costHistory');
   const historyMore = $('#moreCostHistory');
   const appendCostHistory = () => {
@@ -1701,7 +1810,7 @@ async function renderClose(id) {
         const row = $$('.cost-row', box).find((r) => $$('input', r).every((input) => !input.value.trim())) || addRow();
         const [nameInput, amount] = $$('input', row);
         nameInput.value = name;
-        amount.focus();
+        amount.focus(); saveDraft();
       };
       historyBox.appendChild(button);
     }
@@ -1709,61 +1818,76 @@ async function renderClose(id) {
   };
   historyMore.onclick = appendCostHistory;
   appendCostHistory();
-  $$('#warU button').forEach((b) => b.onclick = () => { warU = b.dataset.u; $$('#warU button').forEach((x) => x.classList.toggle('on', x === b)); });
-  $('#warNone').onclick = () => { $('#warN').value = ''; };
+  $$('#warU button').forEach((b) => b.onclick = () => { warU = b.dataset.u; saveDraft(); $$('#warU button').forEach((x) => x.classList.toggle('on', x === b)); });
+  $('#warNone').onclick = () => { $('#warN').value = ''; saveDraft(); };
   $('#warN').oninput = () => { $('#warN').value = $('#warN').value.replace(/\D/g, '').slice(0, 3); };
   $('#diag').onchange = () => {
     const w = $('[name=workDone]');
     if ($('#diag').checked) { $('#warN').value = ''; if (!w.value.trim()) w.value = 'Диагностика'; }
     else if (w.value.trim() === 'Диагностика') w.value = '';
+    saveDraft();
   };
-  $('#f').addEventListener('input', recalc);
+  const form=$('#f'), saveButton=$('[type=submit]',form);
+  const strip=$('#reportDraft');
+  if (draft) { strip.hidden=false; $('span',strip).textContent='Черновик восстановлен'; }
+  if (oldDraft && !draft) toast('Сохранённый отчёт изменился. Открыта актуальная версия',5000);
+  function saveDraft() {
+    if (!form.isConnected || saveButton.disabled) return;
+    const record={ basis, income:form.elements.income.value, date:form.elements.date.value,
+      work:form.elements.workDone.value, diag:$('#diag',form).checked, partner:partnerPayment?.value,
+      warN:$('#warN',form).value, warU, costs:$$('.cost-row',box).map(row=>{
+        const [n,a]=$$('input',row); return {name:n.value,amount:a.value};
+      }) };
+    strip.hidden=false;
+    try {
+      localStorage.setItem(draftKey, JSON.stringify(record));
+      $('span',strip).textContent='Черновик сохранён';
+    } catch { $('span',strip).textContent='Черновик не сохранён'; }
+  }
+  $('#clearReport').onclick=()=>{
+    if (!confirm('Сбросить несохранённые изменения отчёта?')) return;
+    localStorage.removeItem(draftKey); renderClose(id);
+  };
+  form.addEventListener('input',()=>{ recalc(); saveDraft(); });
+  form.addEventListener('change',saveDraft);
   recalc();
-  await photoWidget(o, $('#photos'));
-  if (!wasClosed) $('[name=income]').focus();
-
-  $('#f').onsubmit = async (e) => {
+  form.onsubmit=async e=>{
     e.preventDefault();
-    const fresh = await dbGet('orders', id);
-    if (!fresh) { toast('Заявка больше не существует'); return; }
-    if (partnerPayment && Number(partnerPayment.value) !== (Number(source.amount) || 0)) {
-      if (fresh.leadSource?.mode !== 'manual' || leadNameKey(fresh.leadSource.name) !== leadNameKey(source.name)) {
-        toast('Источник заявки изменился. Откройте отчёт о закрытии заново.'); return;
-      }
-      fresh.leadSource = leadWithAmount(fresh.leadSource, Number(partnerPayment.value));
-    }
-    const date = $('[name=date]').value;
-    const cs = readCosts();
-    const diag = $('#diag').checked;
-    const work = $('[name=workDone]').value.trim() || cs.map((c) => c.name).filter(Boolean).join(', ') || (diag ? 'Диагностика' : '');
-    const closedAt = fromDateInput(date, fresh.closedAt);
-    const n = parseInt($('#warN').value, 10) || 0;
-    let wDays = n, wMonths = null;
-    if (n && warU === 'm') {   // месяцы → точное число дней от даты закрытия
-      const end = new Date(closedAt); end.setMonth(end.getMonth() + n);
-      wDays = Math.round((end - closedAt) / 864e5); wMonths = n;
-    }
-    Object.assign(fresh, {
-      income: parseMoney($('[name=income]').value),
-      costs: cs,
-      workDone: work,
-      diagOnly: diag || undefined,
-      warrantyDays: wDays || null,
-      warrantyMonths: wMonths,
-      status: 'closed',
-      closedAt,
-      updatedAt: Date.now(),
-    });
-    await dbPut('orders', fresh);
-    toast(`№${fresh.num} закрыта · чистыми ${money(orderNet(fresh))}`);
-    changed();
-    go('#/order/' + id, true);
+    if (saveButton.disabled || !validAmounts([form.elements.income,...$$('.cost-row input[inputmode=decimal]',box)])) return;
+    const date=form.elements.date.value;
+    const costs=readCosts(), diag=$('#diag',form).checked;
+    const workDone=form.elements.workDone.value.trim() || costs.map(c=>c.name).filter(Boolean).join(', ') || (diag?'Диагностика':'');
+    const closedAt=fromDateInput(date,o.closedAt);
+    const n=parseInt($('#warN',form).value,10)||0;
+    const warrantyMonths=warU==='m' && n ? n : null;
+    const warrantyDays=warrantyMonths ? warrantyInDays(closedAt,n) : n || null;
+    const income=parseMoney(form.elements.income.value);
+    const amount=partnerPayment ? Number(partnerPayment.value) : null;
+    saveButton.disabled=true;
+    try {
+      const fresh=await dbUpdateOrder(id,current=>{
+        if (reportBasis(current)!==basis) throw new Error('Отчёт изменился. Откройте его заново');
+        if (partnerPayment) current.leadSource=leadWithAmount(current.leadSource,amount);
+        return {...current, income,costs,workDone,diagOnly:diag || undefined,warrantyDays,warrantyMonths,
+          status:'closed',closedAt,updatedAt:Date.now()};
+      });
+      if (!fresh) throw new Error('Заявка была удалена');
+      try { localStorage.removeItem(draftKey); } catch {}
+      toast('№'+fresh.num+' закрыта · чистыми '+money(orderNet(fresh)));
+      changed();
+      if (form.isConnected) go('#/order/'+id,true);
+    } catch (err) { saveButton.disabled=false; toast('Не сохранилось: '+err.message,5000); }
   };
+  await photoWidget(o,$('#photos'));
+  if (form.isConnected && !wasClosed && !draft && !history.state?.viewer) form.elements.income.focus();
+
 }
 
 // ================= РЕКЛАМА И ПРОЧЕЕ (живут в «Отчёте») =================
 async function renderExpenseForm(id) {
-  const e0 = id ? await dbGet('expenses', id) : null;
+  const hash=location.hash;
+  const e0=id ? await dbGet('expenses',id) : null;
+  if (hash!==location.hash) return;
   if (id && !e0) return go('#/report', true);
   setTitle(e0 ? 'Реклама и прочее' : 'Новый расход', true);
   // новый расход — в тот месяц, который открыт в отчёте
@@ -1804,7 +1928,8 @@ async function renderExpenseForm(id) {
   form.onsubmit = async (ev) => {
     ev.preventDefault();
     if (save.disabled) return;
-    const amount = parseMoney($('[name=amount]').value);
+    if (!validAmounts([$('[name=amount]')])) return;
+    const amount=parseMoney($('[name=amount]').value);
     if (!amount) { toast('Введите сумму'); return; }
     const monthly = EXP_MONTHLY.includes(cat);
     const comment = $('[name=comment]').value.trim();
@@ -1814,7 +1939,13 @@ async function renderExpenseForm(id) {
     const rec = { ...(e0 || { id: uid(), createdAt: Date.now() }), category: cat, amount, comment, date, monthly: monthly || undefined, updatedAt: Date.now() };
     lock(true);
     try {
-      await dbPut('expenses', rec);
+      if (e0) {
+        const updated=await dbUpdateExpense(e0.id,current=>{
+          if (current.updatedAt!==e0.updatedAt) throw new Error('Расход изменился. Откройте его заново');
+          return rec;
+        });
+        if (!updated) throw new Error('Расход удалён');
+      } else await dbPut('expenses',rec);
       state.month = monthKey(date); // показать отчёт за тот месяц, куда записали
       toast('Расход сохранён'); changed();
       if (form.isConnected) go('#/report', true);
@@ -1851,34 +1982,50 @@ function monthStats(orders, expenses, key) {
     income, parts, fees, partner, net, byCat, other, profit: net - other };
 }
 
-function sourceStats(orders, expenses, period) {
-  const inPeriod = (date) => date && monthKey(date).startsWith(period);
-  const bySource = new Map();
-  const group = (name = '') => {
-    const key = leadNameKey(name);
-    if (!bySource.has(key)) {
-      bySource.set(key, { name: name || OWN_LEAD, own: !name, received: 0, closed: 0, income: 0, parts: 0, fees: 0 });
-    }
-    return bySource.get(key);
-  };
+function sourceStats(orders,expenses,period) {
+  const within=date=>date && monthKey(date).startsWith(period);
+  const groups=new Map();
+  function group(key,name,partner=false) {
+    if (!groups.has(key)) groups.set(key,{ key,name,own:!partner,received:0,closed:0,income:0,parts:0,fees:0,
+      fresh:0,paid:0,repeats:0,warranties:0,refused:0,cancelled:0,active:0,margin:0,acquisition:0 });
+    return groups.get(key);
+  }
   for (const o of orders) {
-    const received = inPeriod(o.createdAt);
-    const closed = o.status === 'closed' && inPeriod(o.closedAt);
-    const fee = inPeriod(leadCostDate(o)) ? leadCost(o) : 0;
+    const received=within(o.createdAt);
+    const closed=o.status==='closed' && within(o.closedAt);
+    const fee=within(leadCostDate(o)) ? leadCost(o) : 0;
     if (!received && !closed && !fee) continue;
-    const row = group(o.leadSource?.name);
-    if (received) row.received++;
-    if (closed) {
-      row.closed++;
-      row.income += Number(o.income) || 0;
-      row.parts += orderCosts(o);
+    const channel=Object.hasOwn(OWN_CHANNELS,o.channel) ? o.channel : 'unknown';
+    const name=o.leadSource?.name;
+    const row=name ? group('p:'+leadNameKey(name),name,true)
+      : o.isWarranty ? group('warranty','Гарантия') : o.isRepeat ? group('repeat','Повторные клиенты')
+      : group(channel,OWN_CHANNELS[channel]);
+    if (received) {
+      row.received++;
+      if (o.isWarranty) row.warranties++;
+      else if (o.isRepeat) row.repeats++;
+      else {
+        row.fresh++;
+        row.acquisition+=leadCost(o);
+        if (o.status==='closed') {
+          if (o.income>0) row.paid++;
+          row.margin+=(Number(o.income)||0)-orderCosts(o);
+        }
+      }
+      if (o.status==='refused') row.refused++;
+      if (o.status==='cancelled') row.cancelled++;
+      if (isActive(o.status)) row.active++;
     }
-    row.fees += fee;
+    if (closed) {
+      row.closed++;row.income+=Number(o.income)||0;row.parts+=orderCosts(o);
+    }
+    row.fees+=fee;
   }
-  for (const e of expenses) {
-    if (e.category === DIRECT_EXPENSE && inPeriod(e.date)) group().fees += Number(e.amount) || 0;
+  for (const e of expenses) if (e.category===DIRECT_EXPENSE && within(e.date)) {
+    const row=group('direct',DIRECT_EXPENSE);
+    row.fees+=e.amount;row.acquisition+=e.amount;
   }
-  return [...bySource.values()].sort((a, b) => Number(a.own) - Number(b.own) || a.name.localeCompare(b.name, 'ru'));
+  return [...groups.values()].sort((a,b)=>Number(b.key==='direct')-Number(a.key==='direct') || b.received-a.received);
 }
 
 function renderSourceReport(orders, expenses, month) {
@@ -1893,30 +2040,35 @@ function renderSourceReport(orders, expenses, month) {
     ${year ? `<div class="month-nav"><button type="button" id="sourcePrev" aria-label="Предыдущий год">‹</button>
       <b>${year}</b><button type="button" id="sourceNext" aria-label="Следующий год">›</button></div>`
       : `<p class="source-period muted small">${monthName(month)}</p>`}
-    ${rows.length ? rows.map((r) => {
-      const net = r.income - r.parts - r.fees;
-      return `<div class="source-result">
-        <div class="source-result-head"><b>${esc(r.name)}</b>
-          <div class="source-result-net"><span class="muted small">Чистыми</span> <b class="${net < 0 ? 'neg' : 'pos'}">${money(net)}</b></div></div>
-        <div class="muted small">Получено ${r.received} · Закрыто ${r.closed}</div>
-        <div class="muted small">Оплата ${money(r.income)} · Запчасти ${money(r.parts)}</div>
-        <div class="small">${r.own ? 'Расходы на Директ' : 'Партнёру'} ${money(r.fees)}</div>
-      </div>`;
-    }).join('') : '<p class="note">За выбранный период данных пока нет.</p>'}`;
-  const select = (value) => { state.sourceYear = value; renderSourceReport(orders, expenses, month); };
+    ${rows.length ? rows.map(sourceCard).join('') +
+      '<p class="note small">Сверху показаны деньги по датам закрытия и расходов. В деталях — судьба заявок, поступивших за период. Старые заявки без партнёра и метки источника учтены отдельно.</p>'
+      : '<p class="note">За выбранный период данных пока нет.</p>'}`;
+
+  const select = (value) => { state.sourceYear = value; drawSources(month); };
   $('#sourceMonth', card).onclick = () => select(null);
   $('#sourceYear', card).onclick = () => select(year || Number(month.slice(0, 4)));
   if (year) {
-    $('#sourcePrev', card).onclick = () => select(year - 1);
-    $('#sourceNext', card).onclick = () => select(year + 1);
+    $('#sourcePrev', card).onclick = () => select(Math.max(1900,year - 1));
+    $('#sourceNext', card).onclick = () => select(Math.min(9999,year + 1));
   }
 }
 
+async function drawSources(month, loaded) {
+  const year=state.sourceYear;
+  const card=$('#sourceReport');
+  const start=year ? new Date(year,0,1) : new Date(month+'-01T00:00');
+  const data=!year && loaded ? loaded : await reportData(start,
+    new Date(start.getFullYear(),start.getMonth()+(year?12:1),1));
+  if (card?.isConnected && state.sourceYear===year && month===state.month)
+    renderSourceReport(data.orders,data.expenses,month);
+}
 async function renderReport() {
   setTitle('Отчёт');
-  const orders = await dbAll('orders');
-  const expenses = await dbAll('expenses');
+  const hash=location.hash;
   const key = state.month;
+  const {orders,expenses,openNow,sdNow}=await reportData(new Date(shiftMonth(key,-5)+'-01T00:00'),
+    new Date(shiftMonth(key,1)+'-01T00:00'));
+  if (location.hash!==hash || key!==state.month) return;
   const s = monthStats(orders, expenses, key);
   // Средний чек — только по новым клиентам (из рекламы). Деньги с гарантий и повторных — сверху, клиентов от них не прибавляется.
   // Закрытые с оплатой 0 ₽ в средний чек не идут.
@@ -1926,13 +2078,10 @@ async function renderReport() {
   const perClient = by.new.paid ? s.income / by.new.paid : 0;
   const ads = EXP_MONTHLY.reduce((sum, category) => sum + (s.byCat[category] || 0), 0);
   const orDash = (x) => (x ? money(x) : '—');
-  const byDev = {};
-  s.closed.forEach((o) => { const d = o.device || 'Не указано'; byDev[d] = byDev[d] || { n: 0, net: 0 }; byDev[d].n++; byDev[d].net += orderNet(o); });
+
   const months = [-5, -4, -3, -2, -1, 0].map((k) => shiftMonth(key, k));
-  const profits = months.map((m) => monthStats(orders, expenses, m).profit);
+  const profits=profitSeries(orders,expenses,months);
   const maxAbs = Math.max(1, ...profits.map(Math.abs));
-  const openNow = orders.filter((o) => o.status === 'open').length;
-  const sdNow = orders.filter((o) => o.status === 'sd').length;
   const short = (n) => Math.abs(n) >= 1000 ? Math.round(n / 1000) + 'к' : Math.round(n);
   // Заработок по дням месяца (чистыми с заявок)
   const [yy, mm] = key.split('-').map(Number);
@@ -1951,6 +2100,7 @@ async function renderReport() {
     <div class="card">
       <h2>Прибыль за месяц</h2>
       <div class="big-num ${s.profit >= 0 ? 'pos' : 'neg'}">${money(s.profit)}</div>
+      ${compareProfit(s.profit,profits[4],months[4])}
       <div class="stat" style="margin-top:12px">
         <span>Оплата клиентов</span><b>${money(s.income)}</b>
         <span>Расходы на ремонт</span><span>− ${money(s.parts)}</span>
@@ -1962,6 +2112,7 @@ async function renderReport() {
       </div>
     </div>
     <section class="card" id="sourceReport"></section>
+    ${deviceAnalysis(orders,key,s)}
     <div class="card">
       <div class="row card-head"><h2 class="grow">Реклама и прочее</h2><a class="btn sec mini" href="#/expense/new">+ Добавить</a></div>
       ${exps.length ? `<div class="list">${exps.map((e) => `<a class="item" href="#/expense/${e.id}" style="border:0;padding:6px 0">
@@ -1976,6 +2127,10 @@ async function renderReport() {
         <i class="${v < 0 ? 'neg' : ''}" style="height:${Math.round(Math.abs(v) / maxDay * 100)}%"></i>
         <span>${(i + 1) % 5 === 0 || i === 0 ? i + 1 : ''}</span></div>`).join('')}</div>
       <p class="note" style="margin-bottom:0">Дней с закрытыми заявками: ${workDays}${workDays ? ', в среднем ' + money(s.net / workDays) + ' в день' : ''}</p>
+      <details class="fold"><summary><h2>Как считаются дни</h2></summary>
+        <p class="note">Выручка и запчасти учитываются в день закрытия. Покупка заявки вычитается в день оплаты партнёру. В карточке и в списке закрытых заявок она вычитается сразу из результата ремонта.</p>
+        ${perDay.map((v,i)=>v ? '<div class="row small"><span class="grow">'+(i+1)+' '+esc(monthName(key,true))+'</span><b>'+money(v)+'</b></div>':'').join('')}
+      </details>
     </div>
     <div class="card">
       <h2>Выезды</h2>
@@ -1994,8 +2149,8 @@ async function renderReport() {
         <div class="sep"></div>
         <span>Сейчас на СД</span><span>${sdNow}</span>
         <span>Сейчас в работе</span><span>${openNow}</span>
-        ${Object.keys(byDev).length ? '<div class="sep"></div>' : ''}
-        ${Object.entries(byDev).map(([d, v]) => `<span>${esc(d)} · ${v.n} шт</span><span>${money(v.net)}</span>`).join('')}
+        <div class="stat-note">Расчёт по видам техники показан выше, после источников.</div>
+
       </div>
     </div>
     <div class="card">
@@ -2011,7 +2166,7 @@ async function renderReport() {
         ${o.status === 'closed' ? `<span class="${orderNet(o) >= 0 ? 'pos' : 'neg'}">${money(orderNet(o))}</span>` : `<span class="badge ${o.status}">${STATUS[o.status]}</span>`}</div></a>`).join('')}</div></div>` : ''}`;
   $('#prev').onclick = () => { state.month = shiftMonth(key, -1); renderReport(); };
   $('#next').onclick = () => { state.month = shiftMonth(key, 1); renderReport(); };
-  renderSourceReport(orders, expenses, key);
+  await drawSources(key,{orders,expenses});
 }
 
 // ================= ПАРОЛЬ, ДИСК И КОПИИ =================
@@ -2114,6 +2269,7 @@ const foldOpen = new Set();
 const foldAttr = (id) => (foldOpen.has(id) ? 'open' : '');
 
 async function renderSettings() {
+  const hash=location.hash;
   setTitle('Настройки');
   const s = await syncStatus();
   const clientId = (await getMeta('ydClientId')) || '';
@@ -2140,14 +2296,15 @@ async function renderSettings() {
     </div>
     ${s.pendingPhotos ? diskProgressHtml(s.uploadedPhotos, s.uploadedPhotos + s.pendingPhotos) : ''}
     ${s.paused ? `<div class="client-hint bad" style="margin-top:10px"><b>⏸ Отправка на паузе.</b>
-      ${s.paused === 'both' ? 'Данные в телефоне и на Диске различаются — выберите, какую копию оставить.'
+      ${s.paused === 'file' ? 'Восстановлен файл. Выберите, какую копию оставить.' : s.paused === 'both' ? 'Данные в телефоне и на Диске различаются — выберите, какую копию оставить.'
         : comparingDisk ? 'Сравниваю копии телефона и Диска.' : 'Не удалось проверить копию на Диске (нет связи или другой пароль).'}
       <br><button type="button" class="link" id="checkCopy" ${comparingDisk ? 'disabled' : ''}>Проверить копию на Диске</button></div>` : ''}
     ${s.error ? `<p class="small neg">${esc(s.error)}</p>` : ''}
     ${!s.hasKey ? '<p class="small neg">Задайте пароль выше — без него на Диск ничего не отправляется.</p>' : ''}
     ${s.waiting && !s.error && !sendingAll ? `<p class="small muted">${WAIT_WHY[s.waitWhy] || WAIT_WHY.net}</p>` : ''}
     <button class="btn" id="syncNow" style="margin-top:12px" ${sendingAll ? 'disabled' : ''}>${sendingAll ? 'Отправляю…' : s.pendingPhotos > 20 ? 'Отправить всё' : 'Отправить сейчас'}</button>
-    ${s.pendingPhotos > 20 ? '<p class="note" style="margin-top:0">Держите приложение открытым, лучше на зарядке и Wi-Fi. Погаснет экран или свернёте — отправка встанет на паузу и продолжится, когда откроете.</p>' : ''}
+    <button class="btn sec" id="verifyDisk">Проверить Диск без восстановления</button>
+    <button class="btn sec" id="fromDisk">Восстановить с Диска</button>
     <button class="btn sec" id="fromDisk">Восстановить с Диска</button>
     <button class="btn danger" id="disconnect">Отключить Диск</button>
     <p class="note">На Диске в папке «Приложения» лежат только зашифрованные файлы <b>data.bin</b> и папка <b>Фото</b>.
@@ -2176,20 +2333,28 @@ async function renderSettings() {
   const st = await streetsInfo().catch(() => null);
   const stChecked = await getMeta('streetsCheckedAt');
   const fmtDay = (d) => (d ? d.split('-').reverse().join('.') : 'старая, без даты');
-
+  const [safety,trashCount]=await Promise.all([getMeta('safetyInfo'),dbCount('trash')]);
+  if (hash!==location.hash) return;
   view.innerHTML = `
     ${s.hasKey ? `<div class="card"><h2>Яндекс Диск</h2>${disk}</div>
     <details class="card fold" data-fold="pw" ${foldAttr('pw')}><summary><h2>Пароль для шифрования</h2><span class="fold-note">🔒 задан</span></summary>${lock}</details>`
     : `<div class="card"><h2>Пароль для шифрования</h2>${lock}</div>
     <div class="card"><h2>Яндекс Диск</h2>${disk}</div>`}
-    <details class="card fold" data-fold="backup" ${foldAttr('backup')}><summary><h2>Резервная копия без интернета</h2></summary>
-      <p class="note" style="margin-top:0">Файл со всеми заявками и расходами (без фото), зашифрован вашим паролем.
-        Можно отправить себе в Telegram: без пароля его никто не прочитает.</p>
+    <details class="card fold" data-fold="backup" ${foldAttr('backup')}><summary><h2>Копии и восстановление</h2></summary>
+      <p class="note">Обычная копия содержит заявки, расходы и ещё не отправленные снимки. Остальные фото открываются с Диска.</p>
       <button class="btn sec" id="share">Отправить копию…</button>
       <button class="btn sec" id="download">Скачать копию файлом</button>
+      <button class="btn sec" id="fullArchive">Полный архив с фото</button>
+      <p class="note">Архив зашифрован и подходит для переезда. Для недостающих фото нужны Диск, интернет и свободное место.</p>
+      <label class="btn sec">Проверить файл<input type="file" id="verifyFile" accept=".txt,.json,.bin" hidden></label>
       <label class="btn danger" style="margin-top:8px">Восстановить из файла<input type="file" id="restore" accept=".txt,.json,.bin,text/plain,application/json,application/octet-stream" hidden></label>
-      <p class="note">Подходит и зашифрованный файл .bin из папки «История» на Диске.</p>
+      ${safety ? `<button class="btn sec" id="undoRestore">Вернуть данные до замены</button><p class="note">${esc(fmtDate(safety.at))} · заявок ${safety.count}. Хранится на этом телефоне.</p>` : ''}
     </details>
+    <details class="card fold" data-fold="trash" ${foldAttr('trash')}><summary><h2>Корзина</h2><span class="fold-note">${trashCount} · 14 дней</span></summary>
+      <p class="note">Только на этом телефоне. Заявки можно вернуть вместе с фото в течение 14 дней.</p>
+      <div id="trashItems"></div>
+    </details>
+
     <details class="card fold" data-fold="csv" ${foldAttr('csv')}><summary><h2>Таблица для Excel</h2></summary>
       <p class="note" style="margin-top:0">Скачать можно только с паролем. Сам файл <b class="neg">не зашифрован</b>:
         он сохраняется в «Загрузки» этого телефона. Не пересылайте его и удалите, когда он больше не нужен.</p>
@@ -2348,16 +2513,18 @@ async function renderSettings() {
   const cc = $('#checkCopy'); if (cc) cc.onclick = async () => { cc.disabled = true; cc.textContent = 'Проверяю…'; await checkDiskCopy(); };
   const fd = $('#fromDisk'); if (fd) fd.onclick = async () => {
     if (comparingDisk) return;
-    if (!confirm('Заменить данные в телефоне копией с Диска? Несохранённые на Диск изменения пропадут.')) return;
+    if (!confirm('Проверить копию на Диске и сравнить с телефоном?')) return;
     comparingDisk = true;
     try {
       const previousPause = await getMeta('syncPaused');
       await beginDiskCheck();
       const backup = await downloadDiskBackup(askCopyPassword);
       if (!backup) { await setMeta('syncPaused', previousPause || null); toast('На Диске ещё нет копии'); return; }
-      const local = await buildDump();
+      const version=(await getMeta('dataVersion'))||0;
+      const local=await buildDump();
+      if (!await previewBackup(backup.dump,true,'Яндекс Диск',local)) { await setMeta('syncPaused',previousPause||null); return; }
       if (local.orders.length + local.expenses.length) await saveHistoryCopy('phone', local, backup.enc);
-      await restoreDump(backup.dump, true, backup.enc);
+      await restoreDump(backup.dump,true,backup.enc,version);
       await setMetaEntries({ diskLayout: 2, syncPaused: null });
       toast('Восстановлено с Диска'); go('#/orders');
     } catch (e) { toast(e.message); }
@@ -2412,15 +2579,7 @@ async function renderSettings() {
     const d = await buildDump();
     saveFile(new File([ordersCsv(d.orders)], 'заявки-' + toDateInput(Date.now()) + '.csv', { type: 'text/csv' }));
   };
-  $('#restore').onchange = async (e) => {
-    const f = e.target.files[0]; e.target.value = ''; if (!f) return;
-    if (!confirm('Заменить все данные в телефоне данными из файла?')) return;
-    try {
-      const backup = await readBackupFile(f, askCopyPassword);
-      await restoreDump(backup.dump, false, backup.enc);
-      toast('Восстановлено из файла'); requestSync(); go('#/orders');
-    } catch (err) { toast(err.message); }
-  };
+  bindBackups(saveFile);
 
   // items: [{ name, blob() }] — из архива или выбранные по одному
   const addTgPhotos = async (items, btn) => {
@@ -2438,7 +2597,7 @@ async function renderSettings() {
           if (!o) continue;
           blob = blob || await compressImage(await f.blob(), 1600, 0.75);
           if ((await dbByIndex('photos', 'orderId', o.id)).some((p) => p.tgName === f.name)) continue;   // уже добавлено до обрыва
-          await dbPut('photos', { id: uid(), orderId: o.id, kind: 'extra', blob, createdAt: o.createdAt || Date.now(), uploaded: 0, from: 'telegram', tgName: f.name });
+          await dbSavePhoto({ id: uid(), orderId: o.id, kind: 'extra', blob, createdAt: o.createdAt || Date.now(), uploaded: 0, from: 'telegram', tgName: f.name });
         }
         delete map[f.name];
         done++;
@@ -2537,14 +2696,16 @@ async function checkDiskCopy(token) {
     updateSyncBadge();
     const backup = await downloadDiskBackup(askCopyPassword);
     const d = backup?.dump;
-    const local = await buildDump();
+    if (d) validateDump(d);
+    const local=await buildDump();
     const hasLocal = local.orders.length + local.expenses.length > 0;
     const diskHas = d && d.orders.length + (d.expenses || []).length > 0;
     const sameKey = backup && await matchesActiveBackupKey(backup.enc);
-    if (!d || (sameKey && ((!diskHas && !hasLocal) || (diskHas && _isOlderCopyOfThis(d, local))))) {
+    const requireChoice=await getMeta('requireChoice');
+    if (!d || (!requireChoice && sameKey && ((!diskHas && !hasLocal) || (diskHas && _isOlderCopyOfThis(d,local))))) {
       await prepareDiskWrite(d || null);
       if (hasLocal) await markDirty();
-      await setMetaEntries(d ? { diskLayout: 2, syncPaused: null } : { syncPaused: null });
+      await setMetaEntries({...(d ? {diskLayout:2}:{}),syncPaused:null,requireChoice:false});
       requestSync();
       return;
     }
@@ -2587,9 +2748,10 @@ async function diskChoiceDialog(backup, local) {
   try {
     if (choice === 'disk') {
       toast('Сохраняю копию телефона…');
-      const current = await buildDump();
+      const version=(await getMeta('dataVersion'))||0;
+      const current=await buildDump();
       if (current.orders.length + current.expenses.length) await saveHistoryCopy('phone', current, backup.enc);
-      await restoreDump(disk, true, backup.enc);
+      await restoreDump(disk,true,backup.enc,version);
       await setMetaEntries({ diskLayout: 2, syncPaused: null });
       toast('Загружено с Диска', 5000);
     } else if (choice === 'phone') {
@@ -2598,7 +2760,7 @@ async function diskChoiceDialog(backup, local) {
       toast('Сохраняю копию Диска…');
       await saveHistoryCopy('disk');
       await markDirty();
-      await setMetaEntries({ diskLayout: 2, syncPaused: null });
+      await setMetaEntries({diskLayout:2,syncPaused:null,requireChoice:false});
       toast('Отправляю данные телефона на Диск', 4000);
       requestSync();
     }
@@ -2722,7 +2884,7 @@ async function start() {
   tickClock();
   setInterval(tickClock, 10 * 1000);
   $('#backBtn').onclick = () => (history.length > 1 ? history.back() : go('#/today'));
-  try { await tidyPhones(); } catch (e) { console.warn('phones', e); }
+  try { if (!await getMeta('phonesTidied')) { await tidyPhones(); await setMeta('phonesTidied',true); } } catch (e) { console.warn('phones', e); }
   try { const n = await markOldRepeats(); if (n) setTimeout(() => toast('Старые заявки: отмечено повторных — ' + n, 5000), 1500); } catch (e) { console.warn('repeats', e); }
   setTimeout(prefetchOcr, 20 * 1000); // распознавание шильдика — скачать заранее, чтобы работало без сети
   // Пока печатают (клавиатура открыта), нижние панели убираем, чтобы не закрывали поле
@@ -2738,7 +2900,7 @@ async function start() {
   // Запуск с ярлыка (старый ярлык открывал «Заявки») — начинаем с актуальных заявок
   if (history.length <= 1 && (!location.hash || location.hash === '#/orders')) history.replaceState(null, '', location.pathname + '#/today');
   await route();
-  updateSyncBadge();
+  purgeExpiredTrash().catch(e=>console.warn('trash', e));
 
   if ('serviceWorker' in navigator) {
     try {

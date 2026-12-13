@@ -81,7 +81,21 @@ async function ydDelete(token, path, permanently) {
 
 async function ydCopy(token, from, path) {
   const r = await ydFetch(token, '/resources/copy?overwrite=true&from=' + encodeURIComponent(from) + '&path=' + encodeURIComponent(path), { method: 'POST' });
-  if (r.status === 201 || r.status === 202) return true;
+  if (r.status === 201) return true;
+  if (r.status === 202) {
+    // Не заменяем исходный файл, пока Диск не закончил копирование.
+    const { href } = await r.json();
+    if (!href || !href.startsWith(YD_API + '/operations/')) throw new Error('Диск не подтвердил копирование');
+    for (let i=0; i<30; i++) {
+      await _sleep(1000);
+      const reply = await ydFetch(token, href.slice(YD_API.length));
+      if (!reply.ok) await ydFail(reply);
+      const { status } = await reply.json();
+      if (status === 'success') return true;
+      if (status !== 'in-progress') break;
+    }
+    throw new Error('Диск не закончил копирование. Повторите позже');
+  }
   if (r.status === 404) return false;   // копировать нечего
   await ydFail(r);
 }
@@ -174,7 +188,7 @@ async function fetchPhoto(id, askPassword) {
     if (current.blob || current.orderId !== p.orderId || current.remotePath !== p.remotePath
         || current.blobRevision !== p.blobRevision) return null;
     return { ...current, blob: new Blob([plain], { type: 'image/jpeg' }), uploaded: 1 };
-  });
+  }, {localOnly:true});
 }
 
 async function _readEncryptedBackup(bytes, askPassword) {
@@ -190,6 +204,7 @@ async function downloadDiskBackup(askPassword) {
 }
 
 async function readBackupFile(file, askPassword) {
+  if (await file.slice(0,4).text() === 'MZA1') return readFullArchive(file, askPassword);
   const bytes = new Uint8Array(await file.arrayBuffer());
   if (encInfo(bytes)) return _readEncryptedBackup(bytes, askPassword);
   const text = new TextDecoder().decode(bytes);
@@ -202,16 +217,65 @@ async function readBackupFile(file, askPassword) {
 // ---------- Выгрузка данных ----------
 
 async function buildDump() {
-  const orders = await dbAll('orders');
-  const expenses = await dbAll('expenses');
-  const photos = (await dbAll('photos')).map(({ blob, ...p }) => p);
-  return {
-    app: 'master-zayavki',
-    format: 1,
-    exportedAt: new Date().toISOString(),
-    nextNum: (await getMeta('nextNum')) || 1,
-    orders, expenses, photos,
+  const d = await openDB();
+  const tx = d.transaction(['orders','expenses','photos','meta']);
+  const [orders,expenses,pictures,next] = await Promise.all([
+    ...['orders','expenses','photos'].map(n=>_req(tx.objectStore(n).getAll())),
+    _req(tx.objectStore('meta').get('nextNum')),
+  ]);
+  const photos = _ownedPhotos(orders,pictures).map(({blob,thumb,_queue,...p}) => p);
+  return { app:'master-zayavki', format:1, exportedAt:new Date().toISOString(), nextNum:next || 1,
+    orders: orders.map(({_phone,_end,...o}) => o), expenses, photos };
+}
+
+// Полный архив. Каждый кадр шифруется отдельно и привязан к манифесту.
+// Память для расшифровки нужна по одному фото, а не для общей строки base64.
+function sizedBlock(bytes) {
+  const size = new Uint8Array(4);
+  new DataView(size.buffer).setUint32(0,bytes.byteLength);
+  return new Blob([size,bytes]);
+}
+async function fullArchive(askPassword, progress) {
+  const version = await getMeta('dataVersion');
+  const dump = await buildDump();
+  const archiveId = uid();
+  const parts = ['MZA1', sizedBlock(await encryptBytes(JSON.stringify({...dump,archiveId})))];
+  for (const [i,p] of dump.photos.entries()) {
+    progress(i+1,dump.photos.length);
+    const current = await fetchPhoto(p.id,askPassword);
+    if (!current?.blob || current.orderId !== p.orderId || current.blobRevision !== p.blobRevision)
+      throw new Error('Снимок недоступен или изменился. Повторите создание архива');
+    const blob = new Blob([archiveId + '/' + i + '\n',current.blob]);
+    parts.push(sizedBlock(await encryptBytes(blob)));
+  }
+  if (await getMeta('dataVersion') !== version) throw new Error('Заявки изменились. Повторите создание архива');
+  return new File(parts, 'заявки-все-фото-' + _day() + '.bin', {type:'application/octet-stream'});
+}
+async function readFullArchive(file,askPassword) {
+  let offset = 4;
+  const block = async () => {
+    if (offset+4 > file.size) throw new Error('Архив обрывается раньше конца');
+    const len = new DataView(await file.slice(offset,offset+4).arrayBuffer()).getUint32(0);
+    offset += 4;
+    if (!len || offset + len > file.size) throw new Error('Повреждён блок архива');
+    offset += len;
+    return new Uint8Array(await file.slice(offset-len,offset).arrayBuffer());
   };
+  const backup = await _readEncryptedBackup(await block(), askPassword);
+  validateDump(backup.dump, true);
+  const {dump,enc} = backup;
+  for (const [i,p] of dump.photos.entries()) {
+    const info = encInfo(await block());
+    if (!info) throw new Error('Блок фотографии повреждён');
+    const bytes = await crypto.subtle.decrypt({name:'AES-GCM',iv:info.iv},enc.key,info.ct);
+    const prefix = dump.archiveId + '/' + i + '\n';
+    if (new TextDecoder().decode(bytes.slice(0,prefix.length)) !== prefix || bytes.byteLength <= prefix.length)
+      throw new Error('Нарушена последовательность фото в архиве');
+    p.archiveBlob = new Blob([bytes.slice(prefix.length)],{type:'image/jpeg'});
+  }
+  if (offset !== file.size) throw new Error('Лишние данные в архиве');
+  validateDump(dump);
+  return backup;
 }
 
 function _csvCell(v) {
@@ -237,7 +301,9 @@ function ordersCsv(orders) {
     o.status === 'closed' ? (o.income || 0) : '',
     (o.costs || []).map((c) => (c.name || 'расход') + ' ' + c.amount).join(', '),
     o.status === 'closed' ? orderCosts(o) : '', o.status === 'closed' ? orderNet(o) : '',
-    o.leadSource?.name || 'Яндекс Директ', o.leadSource ? leadCost(o) : '',
+    o.leadSource?.name || (o.isWarranty ? 'Гарантия' : o.isRepeat ? 'Повторный клиент' :
+      ({direct:'Яндекс Директ', referral:'Рекомендация', other:'Другой источник'})[o.channel] || 'Своя · без уточнения'),
+    o.leadSource ? leadCost(o) : '',
   ]));
   return _csv(rows);
 }
@@ -254,9 +320,7 @@ function expensesCsv(expenses) {
 
 async function syncStatus() {
   const token = await getMeta('ydToken');
-  const photos = await dbAll('photos');
-  const pendingPhotos = photos.filter((p) => !p.uploaded && p.blob).length;
-  const uploadedPhotos = photos.filter((p) => p.uploaded).length;
+  const [pendingPhotos,uploadedPhotos] = await dbPhotoCounts();
   const dataVersion = (await getMeta('dataVersion')) || 0;
   const syncedVersion = (await getMeta('syncedVersion')) || 0;
   return {
@@ -312,7 +376,7 @@ function _livePhotoPaths(orders, photos) {
 }
 
 async function _pending() {
-  const photos = (await dbAll('photos')).filter((p) => !p.uploaded && p.blob);
+  const photos = await dbByIndex('photos','queue',0);
   const deletes = _dueDeletes((await getMeta('pendingDeletes')) || []);
   const version = (await getMeta('dataVersion')) || 0;
   const dataPending = version !== ((await getMeta('syncedVersion')) || 0);
@@ -403,7 +467,7 @@ async function _migrateToEncrypted(token) {
 
 async function _uploadPendingPhotos(token, photos) {
   if (!photos.length) return 0;
-  const before = (await dbAll('photos')).filter((p) => p.uploaded).length;
+  const [,before] = await dbPhotoCounts();
   await _retry(() => ydMkdir(token, PHOTOS_DIR));
   let sent = 0;
   for (const photo of photos) {
@@ -466,7 +530,9 @@ async function _doSync() {
     // 3. Удалённое в приложении (больше 14 дней назад) — в корзину Диска (там тоже только зашифрованное)
     if (q.deletes.length) {
       const live = _livePhotoPaths(await dbAll('orders'), await dbAll('photos'));
+      const protectedPaths = new Set((await getMeta('safetyInfo'))?.paths || []);
       for (const path of q.deletes) {
+        if (protectedPaths.has(path)) continue;
         // Старые версии могли оставить в очереди фото, уже восстановленное вместе с заявкой.
         if (!live.has(path)) await _retry(() => ydDelete(token, path));
         await setMetaEntries({ pendingDeletes: (list) => (list || []).filter((x) => _pendingDeletePath(x) !== path) });
@@ -498,45 +564,77 @@ function _notify(msg) {
 }
 
 // Восстановить данные из выгрузки (файл или Диск). Фото, которых нет в телефоне, остаются на Диске.
-async function restoreDump(d, fromDisk, enc) {
-  if (!d || d.app !== 'master-zayavki' || !Array.isArray(d.orders)) throw new Error('Это не файл копии заявок');
-  // 1. Проверяем всю копию, пока в телефоне ничего не тронуто
-  const bad = (list, need) => !Array.isArray(list) || list.some((x) => !x || typeof x !== 'object' || need.some((k) => x[k] === undefined || x[k] === null || x[k] === ''));
-  const uniq = (list) => new Set(list.map((x) => x.id)).size === list.length;
-  const expenses = d.expenses || []; const photos = d.photos || [];
-  if (bad(d.orders, ['id']) || bad(expenses, ['id']) || bad(photos, ['id', 'orderId']) || !uniq(d.orders) || !uniq(expenses) || !uniq(photos)) {
-    throw new Error('Копия повреждена — данные в телефоне не тронуты');
+function validateDump(d, readingBlocks = false) {
+  const invalid = () => { throw new Error('Копия повреждена или несовместима. База телефона сохранена'); };
+  if (!d || d.app !== 'master-zayavki' || !Array.isArray(d.orders) ||
+      (d.format != null && d.format !== 1)) invalid();
+  const idOk = v => typeof v === 'string' && /^[a-z0-9_-]+$/i.test(v);
+  const date = v => Number.isFinite(v) && v > 0 && Number.isFinite(+new Date(v));
+  const amount = v => typeof v === 'number' && Number.isFinite(v);
+  const number = v => Number.isSafeInteger(v) && v>0;
+  if (d.nextNum != null && !number(d.nextNum)) invalid();
+  for (const list of [d.orders,d.expenses ?? [],d.photos ?? []]) {
+    if (!Array.isArray(list) || !list.every(x=>idOk(x?.id)) || new Set(list.map(x=>x.id)).size!==list.length) invalid();
   }
+  const numbers = new Set();
+  for (const o of d.orders) {
+    if (!Object.hasOwn(STATUS_RU,o.status) || !number(o.num) || numbers.has(o.num) || !date(o.createdAt)) invalid();
+    numbers.add(o.num);
+    if (o.closedAt != null && !date(o.closedAt) || o.status==='closed' && !o.closedAt ||
+        o.visitAt != null && !date(o.visitAt) || o.income != null && !amount(o.income) ||
+        o.costs != null && (!Array.isArray(o.costs) || o.costs.some(c=>!amount(c?.amount)))) invalid();
+    if (o.leadSource && (typeof o.leadSource.name !== 'string' || !['percent','manual'].includes(o.leadSource.mode) ||
+        !amount(o.leadSource.mode==='manual' ? o.leadSource.amount : o.leadSource.rate))) invalid();
+    if (['warrantyDays','warrantyMonths'].some(k=>o[k]!=null && !Number.isSafeInteger(o[k])) ||
+        ['device','name','model','phone','address','visitDate'].some(k=>o[k]!=null && typeof o[k]!=='string')) invalid();
+  }
+  for (const e of d.expenses || []) if (!date(e.date) || !amount(e.amount) || typeof e.category !== 'string') invalid();
+  const ids = new Set(d.orders.map(o=>o.id));
+  for (const p of d.photos || []) {
+    if (!ids.has(p.orderId) || (p.blobRevision && !idOk(p.blobRevision)) ||
+        p.remotePath && !/^app:\/Фото\/[a-z0-9_-]+\.bin$/i.test(p.remotePath) ||
+        (!readingBlocks && !p.remotePath && !p.inlinePhoto && !(p.archiveBlob instanceof Blob) && !(p.blob instanceof Blob))) invalid();
+    if (p.inlinePhoto !== undefined) {
+      if (typeof p.inlinePhoto !== 'string' || !p.inlinePhoto) invalid();
+      try { if (!atob(p.inlinePhoto).length) invalid(); } catch { invalid(); }
+    }
+  }
+  return d;
+}
+
+async function restoreDump(d, fromDisk, enc, expectedVersion, rollback = false) {
+  validateDump(d);
+  const expenses = d.expenses || [], photos = d.photos || [];
   await withDiskSyncLock(async () => {
-    // 2. Фото из телефона не теряем: снимки копии берут картинку из телефона, остальные снимки телефона остаются
+    const version = (await getMeta('dataVersion')) || 0;
     const local = await dbAll('photos');
-    const byId = new Map(local.map((p) => [p.id, p]));
-    const inDump = new Set(photos.map((p) => p.id));
-    const allPhotos = photos.map(({ inlinePhoto, photoType, ...p }) => {
-      if (inlinePhoto !== undefined) {
-        if (typeof inlinePhoto !== 'string' || !inlinePhoto) throw new Error('Копия содержит повреждённое фото');
-        const blob = new Blob([fromBase64(inlinePhoto)], { type: photoType || 'image/jpeg' });
-        return { ...p, blob, blobRevision: uid(), uploaded: 0, remotePath: null };
-      }
+    const byId = new Map(local.map(p=>[p.id,p]));
+    const allPhotos = photos.map(({inlinePhoto,photoType,archiveBlob,blob,thumb,...p})=>{
+      const packed = archiveBlob instanceof Blob ? archiveBlob
+        : inlinePhoto ? new Blob([fromBase64(inlinePhoto)], {type:photoType || 'image/jpeg'}) : null;
+      if (packed) return {...p,blob:packed,blobRevision:uid(),uploaded:0,remotePath:null};
+      if (rollback && blob instanceof Blob) return {...p,blob,thumb};
+      if (!p.remotePath) throw new Error('Отсутствует снимок в копии');
       const cached = byId.get(p.id);
-      const sameRevision = cached?.orderId === p.orderId && cached.blobRevision === p.blobRevision
-        && (p.blobRevision || !p.remotePath || cached.remotePath === p.remotePath);
-      return { ...p, blob: sameRevision ? cached.blob : null };
-    })
-      .concat(local.filter((p) => !inDump.has(p.id)));
+      const same = cached?.orderId === p.orderId && cached.blobRevision === p.blobRevision &&
+        (p.blobRevision || cached.remotePath===p.remotePath);
+      return {...p,uploaded:1,blob:same ? cached.blob : null,thumb:same ? cached.thumb : null};
+    });
     const maxNum = d.orders.reduce((m, o) => Math.max(m, o.num || 0), 0);
-    const v = ((await getMeta('dataVersion')) || 0) + 1;
+    const v = version + 1;
     const live = _livePhotoPaths(d.orders, allPhotos);
     // repeatsMarked сбрасываем: в старой копии (до 1.28) повторные заявки ещё не отмечены
     const meta = {
       nextNum: Math.max(d.nextNum || 1, maxNum + 1), dataVersion: v, repeatsMarked: null,
-      pendingDeletes: (list) => (list || []).filter((x) => !live.has(_pendingDeletePath(x))),
+      pendingDeletes: (rollback ? d.pendingDeletes || [] : []).filter(x=>!live.has(_pendingDeletePath(x))),
+      syncPaused: fromDisk ? null : 'file', requireChoice: !fromDisk,
+      phonesTidied: null, syncError: null, draftEpoch: uid(),
       photosNeedCheck: !fromDisk,
       ...(await backupKeyMeta(enc)),
     };
     if (fromDisk) meta.syncedVersion = v;
     // 3. Заменяем данные и очередь фото одной операцией, пока отправка ждёт.
-    await dbReplaceAll({ orders: d.orders, expenses, photos: allPhotos }, meta);
+    await dbReplaceAll({ orders: d.orders, expenses, photos: allPhotos }, meta, true, expectedVersion ?? version);
   });
   // 4. Разметить повторные заявки, если копия старая (в приложении; в фоновой части этой функции нет)
   if (typeof markOldRepeats === 'function') { try { await markOldRepeats(); } catch (e) { console.warn('repeats', e); } }
