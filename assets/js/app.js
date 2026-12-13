@@ -58,7 +58,7 @@ const EXP_MONTHLY = ['Реклама', DIRECT_EXPENSE, 'Колибри']; // в�
 const EXP_CATS = [...EXP_MONTHLY, 'Прочее'];
 const STATUS = { open: 'В работе', sd: 'На СД', closed: 'Закрыта', refused: 'Отказ', cancelled: 'Отмена' };
 const SD_WHAT = ['Плата', 'Модуль', 'Блок питания', 'Техника целиком'];
-const APP_VERSION = '1.55'; // вместе с version.json и CACHE в sw.js
+const APP_VERSION = '1.56'; // вместе с version.json и CACHE в sw.js
 
 const state = { filter: 'all', search: '', month: monthKey(Date.now()), sourceYear: null };
 let photoUrls = [];
@@ -773,7 +773,10 @@ async function renderOrderForm(id, warrantyFromId, mode) {
     device: src.device, model: src.model, isWarranty: !repeat, isRepeat: repeat, warrantyOf:repeat ? null : src.id } : {});
   let leadSource = v.leadSource || null;
   let leadChanged = false;
-  let channel = v.channel || 'unknown';
+  let kind = kindOf(v);
+  // В черновике null означает автовыбор. Явный выбор, включая «без уточнения», сохраняем.
+  let channel = v.channel || (o ? 'unknown' : null);
+  const ownChannel = () => channel ?? (kind === 'new' ? 'direct' : 'unknown');
   let warrantyOf = v.warrantyOf || null;
   const addressFields = `
       <div class="addr-row">
@@ -813,7 +816,7 @@ async function renderOrderForm(id, warrantyFromId, mode) {
       <div class="field"><label>Тип заявки <span class="muted" id="kindNote"></span></label>
         <div class="chips" id="kind">${KINDS.map(([k, t]) => `<button type="button" class="chip ${kindOf(v) === k ? 'on' : ''}" data-v="${k}">${t}</button>`).join('')}</div></div>
       <button type="button" class="lead-line" id="orderLead" aria-haspopup="dialog">
-        <span>Источник заявки</span><b>${esc(leadLabel(leadSource,channel))}</b><span aria-hidden="true">›</span>
+        <span>Источник заявки</span><b>${esc(leadLabel(leadSource,ownChannel()))}</b><span aria-hidden="true">›</span>
       </button>
       <button class="btn" type="submit">${o ? 'Сохранить' : 'Создать заявку'}</button>
       ${keepsDraft ? '<button type="button" class="link small" id="discardDraft" hidden>Очистить черновик</button>' : ''}
@@ -821,6 +824,7 @@ async function renderOrderForm(id, warrantyFromId, mode) {
   const form = $('#f');
   let saving = false;
   const leadButton = $('#orderLead', form);
+  const showLead = () => { $('b', leadButton).textContent = leadLabel(leadSource,ownChannel()); };
   leadButton.onclick = async () => {
     leadButton.disabled = true;
     try {
@@ -829,7 +833,7 @@ async function renderOrderForm(id, warrantyFromId, mode) {
       channel=selected.channel || 'unknown';
       leadSource=selected.channel ? null : selected;
       leadChanged = true;
-      $('b', leadButton).textContent = leadLabel(leadSource,channel);
+      showLead();
       saveDraft();
     } finally { leadButton.disabled = false; }
   };
@@ -927,11 +931,11 @@ async function renderOrderForm(id, warrantyFromId, mode) {
   showAddressHints();
 
   // Тип заявки. У новой: клиент уже был — «Повторная» ставится сама (можно переключить)
-  let kind = kindOf(v);
   let kindAuto = v.kindAuto || '';
   let kindTouched = !!o || !!src || !!v.kindTouched;
   const setKind = (k, auto) => {
     kind = k; kindAuto = auto || ''; if (!auto) kindTouched = true;
+    showLead();
     $$('#kind .chip').forEach((x) => x.classList.toggle('on', x.dataset.v === k));
     $('#kindNote').textContent = kindAuto && k === 'repeat' ? '— клиент уже был, отмечено само' : '';
     if (k !== 'warranty') { warrantyOf = null; $('#wbanner').hidden = true; }
@@ -960,7 +964,7 @@ async function renderOrderForm(id, warrantyFromId, mode) {
   function saveDraft() {
     if (!keepsDraft || !form.isConnected) return;
     const data = formValues();
-    const hasDraft = Object.values(data).some(Boolean) || !!device || kind !== 'new' || !!leadSource || channel!=='unknown';
+    const hasDraft = Object.values(data).some(Boolean) || !!device || kind !== 'new' || !!leadSource || channel !== null;
     discard.hidden = !hasDraft;
     writeDraft(hasDraft ? { ...data, ...visitFields(data.visitAt),
       device, kindAuto, kindTouched, isRepeat: kind === 'repeat', isWarranty: kind === 'warranty', warrantyOf, hintedFor, leadSource, channel } : null);
@@ -1138,7 +1142,7 @@ async function renderOrderForm(id, warrantyFromId, mode) {
       if ('device' in fields && rec.device !== fields.device) delete rec.deviceAuto;
       Object.assign(rec,fields,{updatedAt:now,kindSet:true});
       if (repeat && src) rec.repeatOf=src.id;
-      if (!o || leadChanged) { rec.leadSource=leadSource; rec.channel=leadSource ? null : channel; }
+      if (!o || leadChanged) { rec.leadSource=leadSource; rec.channel=leadSource ? null : ownChannel(); }
       if (!o || kind !== initialKind || warrantyOf !== initialWarrantyOf) {
         if (kind === 'warranty') rec.isWarranty = true; else delete rec.isWarranty;
         if (kind === 'warranty' && warrantyOf) rec.warrantyOf = warrantyOf; else delete rec.warrantyOf;

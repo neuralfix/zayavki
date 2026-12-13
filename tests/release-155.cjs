@@ -130,5 +130,54 @@ test('Мои заявки · локальные сценарии', async t => {
     assert.deepEqual(result,[1,2,1,900,760,9740,9740,9740]);
     await route('report');await click('#sourceYear');await click('#sourcePrev');await click('#sourceMonth');
   });
+  await t.test('Источник новой заявки, черновик, повторный клиент и старые записи',async()=>{
+    await p.evaluate(async()=>{
+      const old={id:'old',num:1,status:'closed',phone:fmtPhone('89000000000'),
+        createdAt:Date.now()-86400000,closedAt:Date.now()-3600000,income:3500,costs:[]};
+      await dbReplaceAll({orders:[old]},{nextNum:2});
+    });
+    const source=()=>p.innerText('#orderLead b');
+    const save=async()=>{
+      await click('#topSave');await visible('.ord-meta');
+      return p.evaluate(()=>dbGet('orders',location.hash.split('/').pop()));
+    };
+    const choose=async key=>{
+      await click('#orderLead');await click('[data-channel="'+key+'"]');
+      await p.waitForFunction(()=>!document.querySelector('dialog'));
+    };
+    await route('new');
+    assert.equal(await source(),'Яндекс Директ');
+    assert.equal(await p.evaluate(()=>localStorage.getItem('newOrderDraft')),null);
+    await fill('#orderName','Новый клиент');await route('today');await route('new');
+    await fill('#orderPhone','89000000000');await visible('#kind [data-v=repeat].on');
+    assert.equal(await source(),'Своя · без уточнения');
+    await fill('#orderPhone','89000000001');await visible('#kind [data-v=new].on');
+    assert.equal(await source(),'Яндекс Директ');
+    const fresh=await save();assert.equal(fresh.channel,'direct');
+    await route('new');await choose('referral');await fill('#orderName','Знакомый');
+    await route('today');await route('new');assert.equal(await source(),'Рекомендация');
+    assert.equal((await save()).channel,'referral');
+    await route('new');assert.equal(await source(),'Яндекс Директ');
+    await choose('unknown');await route('today');await route('new');
+    assert.equal(await source(),'Своя · без уточнения');
+    await click('#discardDraft');await p.waitForFunction(()=>document.querySelector('#discardDraft')?.hidden);
+    assert.equal(await source(),'Яндекс Директ');
+    await route('new/old');assert.equal(await source(),'Своя · без уточнения');
+    assert.equal((await save()).channel,'unknown');
+    await route('new/old/repeat');assert.equal(await source(),'Своя · без уточнения');
+    assert.equal((await save()).channel,'unknown');
+    await route('edit/old');assert.equal(await source(),'Своя · без уточнения');
+    await fill('#orderName','Старый клиент');assert.equal((await save()).channel,undefined);
+    const directCount=()=>p.evaluate(async()=>sourceStats(await dbAll('orders'),[],'2026-12')
+      .find(x=>x.key==='direct')?.fresh || 0);
+    assert.equal(await directCount(),1);
+    await route('edit/'+fresh.id);await choose('other');assert.equal((await save()).channel,'other');
+    assert.equal(await directCount(),0);
+    await route('new');await fill('#orderName','От партнёра');
+    await click('#orderLead');await click('#newPartner');await fill('#leadName','Мастер');
+    await click('dialog button[type=submit]');await p.waitForFunction(()=>!document.querySelector('dialog'));
+    const partner=await save();assert.equal(partner.leadSource.name,'Мастер');
+    assert.equal(partner.channel,null);assert.equal(await directCount(),0);
+  });
   assert.deepEqual(errors,[]);
 });
